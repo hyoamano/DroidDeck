@@ -89,6 +89,7 @@ import com.droiddeck.launcher.core.DownloadSource
 import com.droiddeck.launcher.core.PhantomProcessLimit
 import com.droiddeck.launcher.core.PhantomProcessStatus
 import com.droiddeck.launcher.session.FullscreenMode
+import com.droiddeck.launcher.session.RemoteCacheSetting
 import com.droiddeck.launcher.session.SessionPrefs
 import com.droiddeck.launcher.stores.download.StoreDownloadTier
 import com.droiddeck.launcher.R
@@ -899,6 +900,13 @@ internal fun SetupPanel(
 @Composable
 internal fun MemoryGroup(s: FrontEndState, a: FrontEndActions, host: MenuHost, onPairWirelessDebugging: () -> Unit) {
     SettingsGroup(stringResource(R.string.setup_group_memory)) {
+        ChoiceRow(
+            host, "remote-cache", stringResource(R.string.remote_cache), stringResource(R.string.remote_cache_hint),
+            RemoteCacheSetting.choicesMiB.map { mib ->
+                mib to if (mib == 0) stringResource(R.string.game_env_off) else stringResource(R.string.remote_cache_mib, mib)
+            },
+            s.remoteCacheMiB, onPick = a.onRemoteCacheMiB, sideBySide = true,
+        )
         ToggleRow(
             host, "clear-cached-apps", stringResource(R.string.setup_clear_cached),
             stringResource(if (s.adbPaired) R.string.setup_clear_cached_hint else R.string.setup_clear_cached_unpaired),

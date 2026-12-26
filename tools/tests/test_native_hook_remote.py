@@ -1,0 +1,244 @@
+import array
+import os
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+PROBE = r"""
+#define _GNU_SOURCE
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <sys/time.h>
+#include <arpa/inet.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <errno.h>
+#include <limits.h>
+#include <assert.h>
+
+static const char *g_ddnatv_root;
+static size_t g_ddnatv_root_len;
+static long (*libc_syscall)(long, ...) = syscall;
+static void ddnatv_resolve_libc(void) {}
+static void ddnatv_resolve_path(const char *p, size_t n, char *out, size_t size, int *found) {
+    char given[PATH_MAX];
+    assert(n < sizeof(given));
+    memcpy(given, p, n);
+    given[n] = 0;
+    *found = realpath(given, out) != NULL;
+}
+
+#include "tools/nativeguest/hook/remote.c"
+
+int main(int argc, char **argv) {
+    g_ddnatv_root = argv[1];
+    g_ddnatv_root_len = strlen(g_ddnatv_root);
+    remote_init();
+    assert(remote_ids || !strcmp(argv[4], "missing"));
+    assert(remote_open(AT_FDCWD, "/etc/hosts", O_RDONLY) == -2);
+    assert(remote_open(AT_FDCWD, argv[2], O_WRONLY) == -1 && errno == EROFS);
+    assert(remote_open(AT_FDCWD, argv[2], O_TRUNC | O_RDONLY) == -1 && errno == EROFS);
+    assert(remote_open(AT_FDCWD, argv[5], O_WRONLY) == -1 && errno == EROFS);
+    assert(remote_open(AT_FDCWD, argv[6], O_CREAT | O_WRONLY) == -1 && errno == EROFS);
+    assert(remote_open(AT_FDCWD, argv[7], O_RDONLY) == -2);
+    int common = open(argv[8], O_DIRECTORY | O_RDONLY);
+    assert(common >= 0);
+    int dir = open(argv[3], O_DIRECTORY | O_RDONLY);
+    assert(dir >= 0);
+    if (strcmp(argv[4], "online")) {
+        assert(remote_open(AT_FDCWD, argv[2], O_RDONLY) == -1 && errno == EIO);
+        assert(remote_open(dir, "data.pak", O_RDONLY) == -1 && errno == EIO);
+        assert(remote_open(AT_FDCWD, argv[5], O_RDONLY) == -1 && errno == EIO);
+        return 0;
+    }
+    int a = remote_open(AT_FDCWD, argv[2], O_RDONLY | O_CLOEXEC);
+    int b = remote_open(dir, "data.pak", O_RDONLY);
+    assert(a >= 0 && b >= 0);
+    assert(fcntl(a, F_GETFD) & FD_CLOEXEC);
+    struct stat x, y, stable;
+    assert(!fstat(a, &x) && !fstat(b, &y) && !stat(argv[2], &stable));
+    assert(x.st_ino != y.st_ino);
+    assert(remote_identity(&x) && remote_identity(&y));
+    assert(x.st_dev == stable.st_dev && y.st_dev == stable.st_dev);
+    assert(x.st_ino == stable.st_ino && y.st_ino == stable.st_ino);
+    char c;
+    assert(lseek(a, 2, SEEK_SET) == 2);
+    assert(read(b, &c, 1) == 1 && c == 'a');
+    assert(read(a, &c, 1) == 1 && c == 'c');
+    close(a); close(b); close(dir);
+    int steam = remote_open(AT_FDCWD, argv[5], O_RDONLY);
+    assert(steam >= 0 && read(steam, &c, 1) == 1 && c == 'a');
+    close(steam);
+    steam = remote_open(common, "DroidDeck-42/data.pak", O_RDONLY);
+    assert(steam >= 0 && read(steam, &c, 1) == 1 && c == 'a');
+    close(steam); close(common);
+    return 0;
+}
+"""
+
+
+class NativeRemoteTest(unittest.TestCase):
+    def test_descriptor_and_identity(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            guest = base / "linuxfs"
+            folder = guest / "mnt/ddremote/uuid/Game"
+            folder.mkdir(parents=True)
+            placeholder = folder / "data.pak"
+            placeholder.write_bytes(bytes(3))
+            table = base / ".ddremote-ids"
+            table.write_bytes(struct.pack("<QQ", 1, 0) + bytes(4096 * 32))
+            program = base / "probe"
+            subprocess.run(["cc", "-x", "c", "-I", str(ROOT), "-", "-o", str(program)],
+                           input=PROBE, text=True, check=True)
+            args = [str(program), str(guest), str(placeholder), str(folder)]
+            common = guest / "steamapps/common"
+            common.mkdir(parents=True)
+            alias = common / "DroidDeck-42"
+            alias.symlink_to(folder, target_is_directory=True)
+            local = common / "DroidDeck-43"
+            local.mkdir()
+            (local / "data.pak").write_bytes(b"local")
+            def command(mode):
+                return args + [mode, str(alias / "data.pak"), str(alias / "new.ini"), str(local / "data.pak"), str(common)]
+
+            stable = placeholder.stat()
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(f"\0dd.remote.{os.getuid()}")
+                server.listen()
+                server.settimeout(5)
+                with subprocess.Popen(command("online")) as process:
+                    try:
+                        for i in range(4):
+                            source = base / str(i)
+                            source.write_bytes(b"abc")
+                            raw = source.stat()
+                            with server.accept()[0] as client, source.open("rb") as file, table.open("r+b") as ids:
+                                n, = struct.unpack("!H", client.recv(2, socket.MSG_WAITALL))
+                                self.assertEqual(client.recv(n, socket.MSG_WAITALL), b"uuid/Game/data.pak")
+                                ids.seek(8)
+                                ids.write(struct.pack("<Q", raw.st_dev))
+                                ids.seek(16 + 32 * (raw.st_ino % 4096))
+                                ids.write(struct.pack("<QQQQ", raw.st_dev, raw.st_ino, stable.st_dev, stable.st_ino))
+                                ids.flush()
+                                client.sendmsg([b"\1"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [file.fileno()]))])
+                        self.assertEqual(process.wait(timeout=5), 0)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+            subprocess.run(command("offline"), check=True, timeout=5)
+            table.unlink()
+            subprocess.run(command("missing"), check=True, timeout=5)
+
+
+OVERLAY_PROBE = PROBE.split("int main(")[0] + r"""
+#include <sys/wait.h>
+#include <dlfcn.h>
+#include "tools/nativeguest/hook/remote_quota.c"
+
+int main(int argc, char **argv) {
+    g_ddnatv_root = argv[1];
+    g_ddnatv_root_len = strlen(g_ddnatv_root);
+    remote_init();
+    assert(overlay_enabled());
+    int dir = open(argv[2], O_DIRECTORY | O_RDONLY);
+    assert(dir >= 0);
+    int fd = remote_open(dir, "notes", O_RDWR | O_CREAT | O_CLOEXEC);
+    assert(fd >= 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+    int local = remote_open(dir, "notes", O_RDONLY);
+    assert(local >= 0);
+    struct stat a, b;
+    assert(fstat(fd, &a) == 0 && fstat(local, &b) == 0 && a.st_ino == b.st_ino);
+    assert(write(fd, "abc", 3) == 3);
+    assert(pwrite(fd, "d", 1, 7) == 1);
+    assert(pwrite(fd, "e", 1, 8) == -1 && errno == ENOSPC);
+    assert(ftruncate(fd, 9) == -1 && errno == ENOSPC);
+    assert(ftruncate(fd, 6) == 0);
+    struct iovec vec[2] = { { "x", 1 }, { "y", 1 } };
+    assert(pwritev(fd, vec, 2, 7) == -1 && errno == ENOSPC);
+    assert(fcntl(fd, F_SETFL, O_APPEND) == 0);
+    assert(writev(fd, vec, 2) == 2);
+    assert(write(dup(fd), "z", 1) == -1 && errno == ENOSPC);
+    assert(ftruncate(fd, 0) == 0);
+    for (int i = 0; i < 16; i++) {
+        int pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            int n = write(fd, "z", 1);
+            _exit(n == 1 ? 0 : n == -1 && errno == ENOSPC ? 1 : 2);
+        }
+    }
+    int success = 0;
+    for (int i = 0; i < 16; i++) {
+        int status;
+        assert(wait(&status) > 0 && WIFEXITED(status) && WEXITSTATUS(status) <= 1);
+        success += !WEXITSTATUS(status);
+    }
+    assert(success == 8);
+    assert(overlay_mutate('R', dir, "notes", dir, "new", 1) == -1 && errno == EEXIST);
+    assert(overlay_mutate('R', dir, "notes", AT_FDCWD, "/tmp/elsewhere", 0) == -1 && errno == EXDEV);
+    assert(overlay_mutate('D', dir, "notes", -1, NULL, 0) == 0);
+    assert(write(fd, "x", 1) == -1 && errno == ENOSPC);
+    return 0;
+}
+"""
+
+
+class RemoteOverlayTest(unittest.TestCase):
+    def test_local_fd_protocol_and_concurrent_growth(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            guest = base / "linuxfs"
+            view = guest / "mnt/ddremote/uuid/Game"
+            view.mkdir(parents=True)
+            overlay = base / "remote-overlays/uuid"
+            (overlay / "files/nested").mkdir(parents=True)
+            (overlay / "metadata").mkdir()
+            (overlay / "metadata/lock").write_text("12")
+            (overlay / "files/nested/other").write_bytes(bytes(4))
+            (base / ".ddremote-ids").write_bytes(struct.pack("<QQ", 7, 0) + bytes(4096 * 32))
+            program = base / "probe"
+            subprocess.run(["cc", "-x", "c", "-I", str(ROOT), "-", "-ldl", "-o", str(program)],
+                           input=OVERLAY_PROBE, text=True, check=True)
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(f"\0dd.remote.{os.getuid()}")
+                server.listen()
+                server.settimeout(5)
+                with subprocess.Popen([program, guest, view]) as process:
+                    try:
+                        for op, flags in [(b"W", 6), (b"R", 1), (b"D", 0)]:
+                            with server.accept()[0] as client:
+                                self.assertEqual(client.recv(4, socket.MSG_WAITALL), b"\0\0" + op + bytes([flags]))
+                                for name in ([b"notes", b"new"] if op == b"R" else [b"notes"]):
+                                    n, = struct.unpack("!H", client.recv(2, socket.MSG_WAITALL))
+                                    self.assertEqual(client.recv(n, socket.MSG_WAITALL), b"uuid/Game/" + name)
+                                file = overlay / "files/notes"
+                                if op == b"W":
+                                    with file.open("w+b") as out:
+                                        os.link(file, view / "notes")
+                                        rights = array.array("i", [out.fileno()])
+                                        client.sendmsg([b"\0"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)])
+                                elif op == b"R":
+                                    client.sendall(bytes([17]))
+                                else:
+                                    self.assertEqual(file.read_bytes(), b"z" * 8)
+                                    file.unlink()
+                                    (view / "notes").unlink()
+                                    client.sendall(b"\0")
+                        self.assertEqual(process.wait(timeout=5), 0)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()

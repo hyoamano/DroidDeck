@@ -563,6 +563,10 @@ internal fun AddedGameEditor(
                 val startIn = g?.guestDir?.substringAfterLast('/') ?: preview.startIn
                 if (startIn != null) ValueText(startIn) else Loading()
             }
+            RemoteGameSettings(File(folder)) {
+                version++
+                onChanged()
+            }
             val launch = g?.launchOptions ?: preview.launchOptions
             FieldRow(stringResource(R.string.edit_launch_options), onClick = { editing = "launch" }) { ValueText(launch.ifEmpty { "—" }, muted = launch.isEmpty()) }
             Text(stringResource(R.string.trainer_title), fontSize = 12.sp, color = colors.onSurfaceVariant, modifier = Modifier.padding(start = 4.dp, top = 8.dp))

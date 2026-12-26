@@ -1,6 +1,9 @@
 package com.droiddeck.launcher.frontend
 
 import com.droiddeck.launcher.frontend.AddedGameArt.Slot
+import com.droiddeck.launcher.remote.RemoteLibraries
+import com.droiddeck.launcher.remote.RemoteTree
+import com.droiddeck.launcher.runtime.LinuxRuntime
 import com.droiddeck.launcher.session.SessionPrefs
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -166,6 +169,40 @@ class AddedGameArtFillTest {
         sgdbGame = { _, _, _ -> null },
         sgdb = { _, _, _, _ -> false },
     )
+
+    private fun remoteGame(): AddedGames.Game {
+        val folder = File(LinuxRuntime.rootDir(app), "${RemoteTree.MOUNT}/test/Game").apply { mkdirs() }
+        RemoteLibraries(app).prefs.edit().putString("game.test", """{"name":"Game","detected":2050650}""").commit()
+        return AddedGames.Game(folder, "Game", File(folder, "Game.exe"), "/g/Game.exe", "/g", 0x81000012L, 1L, emptyList())
+    }
+
+    @Test fun remoteAppIdOverridesARecentNameMissBeforeSteamStarts() {
+        val g = remoteGame()
+        SteamMatch.put(app, g.folder.path, SteamMatch.Match(null, SteamMatch.Certainty.NONE, "", System.currentTimeMillis()))
+        val asked = ArrayList<String>()
+        assertTrue(AddedGameArt.fetchMissing(app, listOf(g), "", steamFrom(asked, 1)))
+        assertFalse(AddedGameArt.fetchMissing(app, listOf(g), "", steamFrom(asked, 2)))
+        RemoteLibraries(app).setAppId(g.folder, "690790")
+        assertTrue(AddedGameArt.fetchMissing(app, listOf(g), "", steamFrom(asked, 3)))
+        assertEquals(listOf("2050650", "690790"), asked)
+    }
+
+    @Test fun remoteGameReusesSteamImagesUnlessTheUserChoseOne() {
+        val g = remoteGame()
+        val dir = File(SessionPrefs.activeSteamRoot(app), "appcache/librarycache/2050650").apply { mkdirs() }
+        fun image(name: String) = File(dir, name).apply { parentFile?.mkdirs(); writeText("picture") }
+        val cover = image("library_600x900.jpg")
+        image("nested/library_header.jpg")
+        image("library_hero.jpg")
+        image("logo.png")
+        image("icon.jpg")
+        assertEquals(cover, AddedGameArt.resolve(app, g).portrait)
+        assertEquals(AddedGameArt.STEAM, AddedGameArt.describe(app, g).first { it.slot == Slot.COVER }.source)
+        assertTrue(AddedGameArt.missing(app, g).isEmpty())
+        val cache = AddedGameArt.cacheDir(app, g).apply { mkdirs() }
+        val chosen = File(cache, "chosen-p.jpg").apply { writeText("chosen") }
+        assertEquals(chosen, AddedGameArt.resolve(app, g).portrait)
+    }
 
     @Test fun nameMatchedBattleNetArtIsForgottenOnce() {
         val game = game("World of Warcraft: Forever", 9001, source = com.droiddeck.launcher.stores.Store.BATTLENET.id, storeId = "wow_forever")

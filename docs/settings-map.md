@@ -25,6 +25,7 @@ Links of the form `droiddeck://settings/<section>` open a Settings section direc
 | Lighter Steam interface | Settings › Performance (`droiddeck://settings/performance`) | blur, animations, big picture, slow, mali |
 | Pause downloads while you use the controls | Settings › Performance (`droiddeck://settings/performance`) | downloads, big picture, slow, lag |
 | Compile shaders | Settings › Performance (`droiddeck://settings/performance`) | shader, compile, precompile, pre-compile, prepare, fossilize, cache, stutter |
+| Remote game memory cache | Settings › Performance (`droiddeck://settings/performance`) | remote, nas, memory, cache, prefetch, smb |
 | Clear cached apps before a session | Settings › Performance (`droiddeck://settings/performance`) | memory, ram, crash, sleep, killed |
 | Background apps during a session | Settings › Performance (`droiddeck://settings/performance`) | memory, ram, background apps |
 | Wireless debugging | Settings › Performance (`droiddeck://settings/performance`) | wireless, debugging, adb, pair, memory |

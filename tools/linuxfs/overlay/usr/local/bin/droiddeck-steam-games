@@ -18,9 +18,11 @@ import zlib
 
 STATE = ".droiddeck-games.json"
 TRIED = ".droiddeck-import-tried.json"
+LATER = ".droiddeck-import-later.json"
 WINNATIVE = ".winnative-steam/steamapps"
 LIBRARY = "/mnt/droiddeck-sd"
 LEGACY_LIBRARY = "/mnt/bannerlator-sd"
+REMOTE_ROOT = Path("/mnt/ddremote")
 PARKED = ".droiddeck-parked"
 BASE_ID = 76561197960265728
 SPACEWAR = 480
@@ -55,10 +57,80 @@ def legacy_path(path):
     return LEGACY_LIBRARY + path[len(LIBRARY):] if path == LIBRARY or path.startswith(LIBRARY + "/") else path
 
 
+def remote_steam_id(game):
+    appid = game.get("remoteSteamId")
+    if type(appid) is int and 0 < appid < 0x80000000 and appid != SPACEWAR:
+        return appid
+    return None
+
+
+def remote_build(game):
+    data = game.get("remoteManifest")
+    appid = remote_steam_id(game)
+    if not appid or not isinstance(data, dict) or data.get("appid") != str(appid):
+        return None
+
+    def number(value, minimum=1):
+        return (isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value)
+                and minimum <= int(value) < 1 << 64)
+
+    build = data.get("buildid")
+    depots = data.get("InstalledDepots")
+    shared = data.get("SharedDepots", {})
+    if not number(build) or not isinstance(depots, dict) or not depots or not isinstance(shared, dict):
+        return None
+    lines = [f'    "buildid" "{build}"', '    "InstalledDepots"', '    {']
+    for depot, fields in depots.items():
+        if not number(depot) or not isinstance(fields, dict) or not number(fields.get("manifest")):
+            return None
+        lines.extend([f'        "{depot}"', '        {'])
+        for key in ("manifest", "size", "dlcappid"):
+            if key in fields:
+                if not number(fields[key], 0):
+                    return None
+                lines.append(f'            "{key}" "{fields[key]}"')
+        lines.append('        }')
+    lines.append('    }')
+    if shared:
+        lines.extend(['    "SharedDepots"', '    {'])
+        for depot, owner in shared.items():
+            if not number(depot) or not number(owner):
+                return None
+            lines.append(f'        "{depot}" "{owner}"')
+        lines.append('    }')
+    if number(data.get("SizeOnDisk"), 0):
+        lines.append(f'    "SizeOnDisk" "{data["SizeOnDisk"]}"')
+    for key in ("UserConfig", "MountedConfig"):
+        config = data.get(key)
+        language = config.get("language") if isinstance(config, dict) else None
+        if isinstance(language, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", language):
+            lines.extend([f'    "{key}"', '    {', f'        "language" "{language}"', '    }'])
+    return "\n".join(lines) + "\n"
+
+
+def remote_shortcut(game):
+    appid = remote_steam_id(game)
+    if not appid or remote_build(game) is not None:
+        return False
+    for parent in {Path(game["folder"]), Path(game["exe"]).parent}:
+        try:
+            with (parent / "steam_appid.txt").open("rb") as source:
+                data = source.read(65)
+            if len(data) <= 64 and data.removeprefix(b"\xef\xbb\xbf").strip() == str(appid).encode():
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def source_stamp(game):
     try:
         exe = Path(game["exe"])
         stat = exe.stat()
+        remote = remote_steam_id(game)
+        if remote:
+            # Refreshing a sparse index may replace the placeholder without changing the remote game.
+            return [game["name"], str(exe), stat.st_size, "remote", remote]
         hints = []
         for parent in sorted({Path(game["folder"]), exe.parent}):
             hint = parent / "steam_appid.txt"
@@ -103,6 +175,9 @@ def manifest_identity(game):
 
 
 def identify(game):
+    remote = remote_steam_id(game)
+    if remote:
+        return remote
     folder = Path(game["folder"])
     found = manifest_identity(game)
     if found is not False:
@@ -217,19 +292,54 @@ def request_restart(steam_root):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
 
 
-def ask_restart(names, timeout=600, clock=None, sleep=None):
-    clock, sleep = clock or time.monotonic, sleep or time.sleep
+def prompt_files():
     folder = Path(os.environ.get("HOME", "/root"), ".cache/droiddeck")
-    ask, answer = folder / "steam-import.json", folder / "steam-import.answer"
+    return folder / "steam-import.json", folder / "steam-import.answer"
+
+
+def launch_guard(steam_root):
+    log = Path(steam_root) / "logs/console_log.txt"
+    try:
+        offset = log.stat().st_size
+    except OSError:
+        offset = 0
+    launching = os.environ.get("DD_STEAM_GAME_LAUNCH") == "1"
+
+    def blocked():
+        nonlocal offset, launching
+        if not launching:
+            try:
+                with log.open("rb") as source:
+                    end = source.seek(0, os.SEEK_END)
+                    source.seek(offset if offset <= end else 0)
+                    for line in source:
+                        if b"GameAction [AppID " in line and b" : LaunchApp " in line:
+                            launching = True
+                            break
+                    offset = source.tell()
+            except OSError:
+                pass
+        return launching or game_running()
+
+    return blocked
+
+
+def ask_restart(names, timeout=600, clock=None, sleep=None, blocked=None):
+    clock, sleep = clock or time.monotonic, sleep or time.sleep
+    blocked = blocked or game_running
+    ask, answer = prompt_files()
     token = str(time.time_ns())
     answer.unlink(missing_ok=True)
-    save_json(ask, {"token": token, "games": names})
+    session = Path(os.environ.get("DD_DEBUG_DIR", "")).name
+    save_json(ask, {"token": token, "games": names, "session": session})
     try:
         deadline = clock() + timeout
         while clock() < deadline:
             reply = read_json(answer, None)
             if isinstance(reply, dict) and reply.get("token") == token:
                 return reply.get("choice") == "now"
+            if blocked():
+                return None
             sleep(1)
         return False
     finally:
@@ -237,26 +347,45 @@ def ask_restart(names, timeout=600, clock=None, sleep=None):
         answer.unlink(missing_ok=True)
 
 
+def installed(steamapps, appid):
+    try:
+        text = (steamapps / f"appmanifest_{appid}.acf").read_text(errors="replace")
+        folder = re.search(r'"installdir"\s*"([^"/\\]+)"', text, re.I)
+        flags = re.search(r'"StateFlags"\s*"([0-9]{1,10})"', text, re.I)
+        return (folder is not None and folder[1] not in (".", "..") and flags is not None and int(flags[1]) & 4
+                and re.search(rf'"appid"\s*"{appid}"', text, re.I) is not None
+                and (steamapps / "common" / folder[1]).is_dir())
+    except (OSError, ValueError):
+        return False
+
+
+def saved_ids(path):
+    values = read_json(path, [])
+    return {value for value in values if type(value) is int} if isinstance(values, list) else set()
+
+
 def unimported(steam_root, snapshot, candidates):
     config = Path(steam_root) / "userdata" / snapshot["account"] / "config"
     routes = read_json(config / ".droiddeck-routes.json", {})
-    routed = set(routes.values()) if isinstance(routes, dict) else set()
-    tried = read_json(config / TRIED, [])
-    tried = {appid for appid in tried if isinstance(appid, int)} if isinstance(tried, list) else set()
-    owned = {appid for appid in candidates.values() if snapshot["owned"].get(str(appid)) is True}
-    if tried - routed != tried:
+    routed = {v for v in routes.values() if type(v) is int} if isinstance(routes, dict) else set()
+    tried = saved_ids(config / TRIED)
+    if tried & routed:
         save_json(config / TRIED, sorted(tried - routed))
-    return sorted(owned - routed - tried)
+    owned = {appid for appid in candidates.values() if snapshot["owned"].get(str(appid)) is True}
+    pending = owned - routed - tried - saved_ids(config / LATER)
+    roots = libraries(steam_root) if pending else []
+    return sorted(appid for appid in pending if not any(installed(root / "steamapps", appid) for root in roots))
 
 
-def remember_tried(steam_root, account, appids):
-    config = Path(steam_root) / "userdata" / account / "config"
-    tried = read_json(config / TRIED, [])
-    tried = {appid for appid in tried if isinstance(appid, int)} if isinstance(tried, list) else set()
-    save_json(config / TRIED, sorted(tried | set(appids)))
+def remember_import(steam_root, account, appids, record):
+    path = Path(steam_root) / "userdata" / account / "config" / record
+    save_json(path, sorted(saved_ids(path) | set(appids)))
 
 
 def watch(steam_root, listing):
+    for path in prompt_files():
+        path.unlink(missing_ok=True)
+    blocked = launch_guard(steam_root)
     games = [game for game in read_json(listing, []) if not store_game(game) and not game.get("native") and steam_program(game)]
     if os.environ.get("DD_STEAM_OFFLINE") == "1" or not games:
         return
@@ -304,7 +433,8 @@ def watch(steam_root, listing):
                     snapshot["candidates"] = candidates
                     snapshot["sources"] = sources
                     save_json(Path(steam_root) / "userdata" / snapshot["account"] / "config" / STATE, snapshot)
-                    pending = unimported(steam_root, snapshot, candidates)
+                    eligible = {game["folder"] for game in games if not remote_shortcut(game)}
+                    pending = unimported(steam_root, snapshot, {k: v for k, v in candidates.items() if k in eligible})
                     account = snapshot["account"]
                     confirmed = key
                     status = "matched %d/%d games; %d owned" % (len(candidates), len(games), sum(snapshot["owned"].values()))
@@ -314,12 +444,16 @@ def watch(steam_root, listing):
                 next_probe = time.monotonic() + min(300, 30 * 2 ** failures)
         elif candidates:
             status = last_status
-        if pending and pending != requested and not game_running() and downloads_idle(steam_root):
+        if pending and pending != requested and not blocked() and downloads_idle(steam_root):
             requested = pending
             names = sorted({game["name"] for game in games if candidates.get(game["folder"]) in pending})
             try:
-                remember_tried(steam_root, account, pending)
-                if ask_restart(names) and not game_running() and downloads_idle(steam_root):
+                choice = ask_restart(names, blocked=blocked)
+                if choice is not None:
+                    remember_import(steam_root, account, pending, TRIED)
+                if choice is False:
+                    remember_import(steam_root, account, pending, LATER)
+                if choice and not blocked() and downloads_idle(steam_root):
                     print("droiddeck-steam-games: restarting the client once to import %s" % pending, flush=True)
                     request_restart(steam_root)
                 else:
@@ -481,6 +615,30 @@ def compatibility():
     return runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), "steam-compatibility"))
 
 
+def refresh_remote_build(text, build):
+    compat = compatibility()
+    tokens = compat["tokenize"](text)
+    if tokens[:2] != ['"AppState"', '{'] or compat["block_end"](tokens, 1) != len(tokens) - 1:
+        return text
+    kept, previous = tokens[:2], []
+    replaced = {'"buildid"', '"installeddepots"', '"shareddepots"', '"sizeondisk"'}
+    for key in ('"UserConfig"', '"MountedConfig"'):
+        if key in build:
+            replaced.add(key.lower())
+    i = 2
+    while i < len(tokens) - 1:
+        end = compat["block_end"](tokens, i + 1) + 1 if tokens[i + 1] == "{" else i + 2
+        if end >= len(tokens) or tokens[i] in ("{", "}") or tokens[i + 1] == "}":
+            return text
+        dest = previous if tokens[i].lower() in replaced else kept
+        dest.extend(tokens[i:end])
+        i = end
+    updated = compat["tokenize"](build)
+    if updated == previous:
+        return text
+    return compat["serialize"](kept + updated + ["}"])
+
+
 def seed_install(steam_root, game, appid):
     steamapps = Path(steam_root) / "steamapps"
     common = steamapps / "common"
@@ -492,15 +650,25 @@ def seed_install(steam_root, game, appid):
     legacy = minimal.replace('    "Universe" "1"\n', '')
     # Steam checks every file of an import with no build before updating it, from scratch each time it is interrupted.
     bare = manifest_text(appid, game["name"], name, True)
-    build = installed_build(source, appid, name)
-    if build is None:
+    remote = remote_build(game) if appid == remote_steam_id(game) else None
+    build = remote or installed_build(source, appid, name)
+    if remote:
+        content = bare[:-2] + remote + '}\n'
+    elif build is None:
         content = bare
     elif build.lstrip().startswith('"AppState"'):
         content = build
     else:
         content = minimal[:-2] + '    "InstalledDepots"\n    {\n' + build + '    }\n}\n'
     manifest = steamapps / f"appmanifest_{appid}.acf"
-    if target.is_symlink() and os.readlink(target) != str(source) and os.readlink(target) == legacy_path(source):
+    previous = target.readlink() if target.is_symlink() else None
+    removed_remote = (remote and previous and previous.parent.parent == source.parent.parent == REMOTE_ROOT
+                      and not os.path.lexists(previous.parent) and source.is_dir()
+                      and not (steamapps / "downloading" / str(appid)).exists()
+                      and not any((root / "steamapps" / manifest.name).is_file()
+                                  and (root != Path(steam_root) or not ours(manifest, appid))
+                                  for root in libraries(steam_root)))
+    if previous and previous != source and (str(previous) == legacy_path(source) or removed_remote):
         relink = target.with_name(name + ".droiddeck")
         relink.unlink(missing_ok=True)
         relink.symlink_to(source, target_is_directory=True)
@@ -513,7 +681,11 @@ def seed_install(steam_root, game, appid):
                 return True
             text = existing.read_text()
             staging = (steamapps / "downloading" / str(appid)).exists()
-            if build is None and update_not_started(text, steamapps, appid, name):
+            if remote and staging:
+                return True
+            if remote and ours(existing, appid) and re.search(r'"StateFlags"\s*"4"', text) and text != minimal:
+                wanted = refresh_remote_build(text, remote)
+            elif build is None and update_not_started(text, steamapps, appid, name):
                 wanted = update_on_launch(text)
             elif ((text in (minimal, bare, legacy, legacy.replace('"StateFlags" "4"', '"StateFlags" "2"')) and not staging)
                   or (build is not None and update_not_started(text, steamapps, appid, name))):
@@ -639,6 +811,14 @@ def route(steam_root, acct, games):
         if game.get("native"):
             shortcuts.append(game)
             continue
+        if remote_shortcut(game):
+            # Steam can require local installation updates for a read-only remote folder.
+            try:
+                release(steam_root, game, lambda old: True, "uses its remote steam_appid.txt")
+            except OSError as error:
+                print(f"droiddeck-steam-games: earlier remote import not undone ({error})")
+            shortcuts.append(game)
+            continue
         if not steam_program(game):
             release_stale(steam_root, game, lambda old: old == SPACEWAR)
             share_prefix(steam_root, game)
@@ -649,6 +829,9 @@ def route(steam_root, acct, games):
         stamp = source_stamp(game)
         recorded = sources.get(folder, sources.get(legacy_path(folder)))
         current = stamp is not None and recorded in (stamp, [stamp[0], legacy_path(stamp[1])] + stamp[2:])
+        remote = remote_steam_id(game)
+        if remote and remote_build(game) and stamp is not None and owned.get(str(remote)) is True:
+            appid, current = remote, True
         named = isinstance(appid, int) and 0 < appid < 0x80000000 and appid != SPACEWAR
         release_stale(steam_root, game, lambda old: old == SPACEWAR or (current and named and old != appid))
         confirmed = named and current and owned.get(str(appid)) is True
@@ -660,7 +843,7 @@ def route(steam_root, acct, games):
                 print(f"droiddeck-steam-games: {game.get('name', appid)} stays a shortcut this session: it could not be linked as Steam app {appid}")
             except OSError as error:
                 print(f"droiddeck-steam-games: import unavailable ({error})")
-        elif named and seeded(steamapps, game, appid):
+        elif named and (not remote_steam_id(game) or current) and seeded(steamapps, game, appid):
             routes[str(game["appid"])] = appid
             continue
         share_prefix(steam_root, game)

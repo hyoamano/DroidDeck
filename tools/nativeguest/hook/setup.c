@@ -38,6 +38,9 @@ static void init_ddnatv_hook(void) {
             }
         }
     }
+    int before_remote = errno;
+    remote_init();
+    errno = before_remote;
     // The SIGSYS handler answers id calls with these and cannot look them up itself
     if (app_user_mode()) load_app_ids();
     ddnatv_load_binds(getenv("DDNATV_BINDS"), getenv("DDNATV_BINDS_KERNEL"));

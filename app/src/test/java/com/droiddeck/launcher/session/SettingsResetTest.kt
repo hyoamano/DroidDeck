@@ -34,6 +34,11 @@ class SettingsResetTest {
     @Test fun settingsGoBackToTheirDefaults() {
         SessionPrefs.setTheme(app, "ocean")
         SessionPrefs.setBackDoubleTapMs(app, 100)
+        assertEquals(32, SessionPrefs.remoteCacheMiB(app))
+        session.edit().putInt("remoteCacheMiB", -1).commit()
+        assertEquals(32, SessionPrefs.remoteCacheMiB(app))
+        SessionPrefs.setRemoteCacheMiB(app, 0)
+        assertEquals(0, SessionPrefs.remoteCacheMiB(app))
         SessionPrefs.setDiskSpill(app, true)
         SessionPrefs.setAdaptiveSuspendDelaySeconds(app, 300)
         SessionPrefs.setAdaptiveSuspendOnLowMemory(app, false)
@@ -70,6 +75,7 @@ class SettingsResetTest {
 
         assertEquals("graphite", SessionPrefs.theme(app))
         assertEquals(500, SessionPrefs.backDoubleTapMs(app))
+        assertEquals(32, SessionPrefs.remoteCacheMiB(app))
         assertFalse(SessionPrefs.diskSpill(app))
         assertEquals(0, SessionPrefs.adaptiveSuspendDelaySeconds(app))
         assertTrue(SessionPrefs.adaptiveSuspendOnLowMemory(app))

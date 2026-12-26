@@ -2,6 +2,7 @@ package com.droiddeck.launcher.frontend
 
 import android.content.Context
 import com.droiddeck.launcher.R
+import com.droiddeck.launcher.remote.RemoteTree
 import com.droiddeck.launcher.runtime.LinuxRuntime
 import com.droiddeck.launcher.session.GameStorage
 import com.droiddeck.launcher.session.SessionPrefs
@@ -292,7 +293,7 @@ object Library {
         }
         val played = shortcutsLastPlayed(SessionPrefs.steamRoot(context, arch))
         val addedGames = own.map { g -> addedGame(context, g, roots, played[g.appId] ?: 0L) }
-        return (steam + addedGames + shortcuts).distinctBy { it.gameId }
+        return mergeGames(steam, addedGames + shortcuts)
     }
 
     fun recordPlayed(context: Context, game: SteamGame) {
@@ -334,10 +335,22 @@ object Library {
 
     internal fun mergeQuickSteamGames(
         quick: List<SteamGame>, previous: List<SteamGame>, claimed: Set<String>,
-    ): List<SteamGame> = (quick + previous.filter { game ->
-        game.library == STEAM_SHORTCUT || game.library == ADDED && (game.isAlternateProgram ||
+    ): List<SteamGame> = mergeGames(quick, previous.filter { game ->
+        game.library == STEAM_SHORTCUT || game.library == ADDED && (game.isAlternateProgram || remoteEntry(game) ||
             game.gameFiles?.absolutePath.let { it == null || it !in claimed })
-    }).distinctBy { it.gameId }
+    })
+
+    private fun remoteEntry(game: SteamGame) = game.library == ADDED &&
+        game.gameFiles?.parentFile?.parentFile?.path?.endsWith("/${RemoteTree.MOUNT}") == true
+
+    private fun mergeGames(steam: List<SteamGame>, other: List<SteamGame>): List<SteamGame> {
+        val remote = other.filter(::remoteEntry).associateBy { it.gameId }
+        val merged = steam.map { game ->
+            val linked = game.addedShortcutOrigin != null || game.gameFiles?.name == seededInstallDir(game.appId)
+            if (linked) remote[game.gameId] ?: game else game
+        }
+        return (merged + other).distinctBy { it.gameId }
+    }
 
     fun claimedFolders(steam: List<SteamGame>): Set<String> = steam.filter(::fromSteamClient).flatMap { g ->
         val dir = g.gameFiles ?: return@flatMap emptyList()
@@ -376,6 +389,14 @@ object Library {
         fun find(names: List<String>): File? = names.asSequence()
             .flatMap { name -> dirs.asSequence().map { File(it, name) } }
             .firstOrNull { it.isFile && it.length() > 0L }
+
+        fun find(slot: AddedGameArt.Slot): File? = when (slot) {
+            AddedGameArt.Slot.COVER -> find(STEAM_CAPSULES)
+            AddedGameArt.Slot.WIDE -> find(listOf("library_header.jpg", "header.jpg"))
+            AddedGameArt.Slot.BACKGROUND -> find(STEAM_HEROES)
+            AddedGameArt.Slot.LOGO -> find(STEAM_LOGOS)
+            AddedGameArt.Slot.ICON -> icon()
+        }
 
         fun icon(): File? = find(listOf("icon.jpg", "icon.png"))
             ?: entries.firstOrNull { it.isFile && STEAM_ICON.matches(it.name) }

@@ -131,6 +131,8 @@ import com.droiddeck.launcher.session.LoadingState
 import com.droiddeck.launcher.hud.DroidDeckHudConfig
 import com.droiddeck.launcher.hud.DroidDeckHudHost
 import com.droiddeck.launcher.session.PerfMode
+import com.droiddeck.launcher.session.SteamGameProcess
+import com.droiddeck.launcher.session.SteamImportPrompt
 import com.droiddeck.launcher.session.SteamRepair
 import com.droiddeck.launcher.session.GameEnvironmentStore
 import com.droiddeck.launcher.session.GpuClockPin
@@ -412,7 +414,7 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
     private var gestureConfig = com.droiddeck.launcher.input.TouchGestureConfig()
     private var gestureGame by mutableStateOf<String?>(null)
     private var gestureSettingsOpen by mutableStateOf(false)
-    private var steamImportAsk by mutableStateOf<com.droiddeck.launcher.session.SteamImportPrompt.Ask?>(null)
+    private var steamImportAsk by mutableStateOf<SteamImportPrompt.Ask?>(null)
     private var steamImportAnswered: String? = null
     private var directHoldBehavior by mutableStateOf(com.droiddeck.launcher.input.TouchGestureConfig.MOUSE_BEHAVIOR_CLICK)
     private var relativeMouseMode by mutableIntStateOf(0)
@@ -1752,19 +1754,24 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
                 LaunchedEffect(Unit) {
                     val root = LinuxRuntime.rootDir(this@SessionActivity)
                     while (true) {
-                        val ask = if (SessionState.running && SessionState.mode == SessionService.MODE_STEAM) {
-                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.droiddeck.launcher.session.SteamImportPrompt.read(root) }
+                        val ask = if (SessionState.running && SessionState.mode == SessionService.MODE_STEAM &&
+                            SessionState.phase == SessionPhase.READY && !SessionState.stopRequested) {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                SteamImportPrompt.read(root)?.takeUnless { SteamGameProcess.running() }
+                            }
                         } else null
                         steamImportAsk = ask?.takeIf { it.token != steamImportAnswered }
                         kotlinx.coroutines.delay(1500)
                     }
                 }
-                steamImportAsk?.takeIf { !loading.visible }?.let { ask ->
+                steamImportAsk?.takeIf {
+                    !loading.visible && !SessionState.suspended && !SteamImportPrompt.gameRequested()
+                }?.let { ask ->
                     androidx.compose.runtime.key(ask.token) {
                         com.droiddeck.launcher.ui.SteamImportDialog(ask.games) { now ->
                             val root = LinuxRuntime.rootDir(this@SessionActivity)
                             Thread({
-                                if (com.droiddeck.launcher.session.SteamImportPrompt.answer(root, ask.token, now)) runOnUiThread {
+                                if (SteamImportPrompt.answer(root, ask.token, now)) runOnUiThread {
                                     steamImportAnswered = ask.token
                                     if (steamImportAsk?.token == ask.token) steamImportAsk = null
                                 }

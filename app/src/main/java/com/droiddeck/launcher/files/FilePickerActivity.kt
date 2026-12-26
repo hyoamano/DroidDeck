@@ -14,6 +14,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
 import com.droiddeck.launcher.R
 import com.droiddeck.launcher.ui.DroidDeckTheme
+import com.droiddeck.launcher.ui.RemotePickerButton
 import java.io.File
 
 class FilePickerActivity : ComponentActivity() {
@@ -50,6 +51,14 @@ class FilePickerActivity : ComponentActivity() {
                             setResult(Activity.RESULT_OK, Intent().putExtra(EXTRA_SELECTED_FILE, file.absolutePath))
                             finish()
                         },
+                        pickAction = if (intent.getBooleanExtra(EXTRA_ALLOW_REMOTE, false)) {
+                            {
+                                RemotePickerButton { folder ->
+                                    setResult(Activity.RESULT_OK, Intent().putExtra(EXTRA_REMOTE_GAME, folder.absolutePath))
+                                    finish()
+                                }
+                            }
+                        } else null,
                         pickAll = intent.getStringExtra(EXTRA_ALL_LABEL),
                         onPickAll = { dir, hidden ->
                             setResult(Activity.RESULT_OK, Intent().putExtra(EXTRA_SELECTED_FOLDER, dir.absolutePath).putExtra(EXTRA_SHOW_HIDDEN, hidden))
@@ -78,5 +87,7 @@ class FilePickerActivity : ComponentActivity() {
         const val EXTRA_SELECTED_FOLDER = "selectedFolder"
         const val EXTRA_SHOW_HIDDEN = "showHidden"
         const val EXTRA_FOR_GAMES = "forGames"
+        const val EXTRA_ALLOW_REMOTE = "allowRemote"
+        const val EXTRA_REMOTE_GAME = "remoteGame"
     }
 }

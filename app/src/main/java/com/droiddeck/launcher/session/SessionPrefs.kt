@@ -1728,6 +1728,15 @@ object SessionPrefs {
         prefs(context).edit().putInt("backgroundAppLimit", limit).apply()
     }
 
+    fun remoteCacheMiB(context: Context): Int =
+        prefs(context).getInt("remoteCacheMiB", RemoteCacheSetting.DEFAULT_MIB)
+            .takeIf { it in RemoteCacheSetting.choicesMiB } ?: RemoteCacheSetting.DEFAULT_MIB
+
+    fun setRemoteCacheMiB(context: Context, mib: Int) {
+        require(mib in RemoteCacheSetting.choicesMiB)
+        prefs(context).edit().putInt("remoteCacheMiB", mib).apply()
+    }
+
     fun graphicsMemoryLimitMb(context: Context): Int =
         prefs(context).getInt("graphicsMemoryLimitMb", VramCap.OFF).takeIf { it in VramCap.CHOICES_MB } ?: VramCap.OFF
     fun setGraphicsMemoryLimitMb(context: Context, mb: Int) {

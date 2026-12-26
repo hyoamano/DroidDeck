@@ -22,12 +22,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import com.droiddeck.launcher.R
 import com.droiddeck.launcher.input.SecondScreenMode
+import com.droiddeck.launcher.remote.RemoteLibraries
 import com.droiddeck.launcher.session.SessionPrefs
 
 /** The launcher as a whole: rail and page, opened on each tab through FrontEndState.navigate. */
@@ -52,6 +54,21 @@ private fun NpuFlow(percent: Int) = PreviewHost {
 
 @DroidDeckPreviews @Composable private fun SteamTabPreview() = Launcher("steam")
 @DroidDeckPreviews @Composable private fun SteamEmptyPreview() = Launcher("steam", games = emptyList())
+@Composable
+private fun RemoteLibrary(adding: Boolean) = PreviewHost {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val state = remember(context, scope, adding) {
+        RemotePickerState(RemoteLibraries(context), scope).apply {
+            if (adding) add(protocols.first())
+        }
+    }
+    RemotePickerDialog(state, {}, {})
+}
+
+@DroidDeckPreviews @Composable private fun RemoteLibraryPreview() = RemoteLibrary(adding = false)
+@DroidDeckPreviews @Composable private fun RemoteConnectionPreview() = RemoteLibrary(adding = true)
+
 @DroidDeckPreviews @Composable private fun LibraryPreview() = Launcher("games")
 @DroidDeckPreviews @Composable private fun LibraryEmptyPreview() = Launcher("games", games = emptyList())
 @DroidDeckPreviews @Composable private fun LibraryRatingsPreview() = RatedLibrary()
@@ -383,6 +400,8 @@ internal val previewCases: List<PreviewCase> = com.droiddeck.launcher.files.expl
     PreviewCase("steam-tab-signed-in") {
         PreviewHost { FrontEndScreen(sampleState(navigate = "steam", offlineAccount = ""), sampleActions) }
     },
+    PreviewCase("remote-library") { RemoteLibraryPreview() },
+    PreviewCase("remote-connection") { RemoteConnectionPreview() },
     PreviewCase("library", storesLoaded) { Launcher("games") },
     PreviewCase("library-empty", storesLoaded) { Launcher("games", games = emptyList()) },
     PreviewCase("library-ratings", storesLoaded) { RatedLibrary() },

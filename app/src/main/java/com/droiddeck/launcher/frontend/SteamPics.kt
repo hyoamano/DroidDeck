@@ -121,18 +121,24 @@ object SteamPics {
         return SteamAppInfo.infoOf(app)
     }
 
-    private class KeyValues(private val s: String) {
+    internal class KeyValues(private val s: String, private val strict: Boolean = false) {
         private var i = 0
-        fun read(): Map<String, Any> = map(top = true)
-        private fun map(top: Boolean): Map<String, Any> {
+        fun read(): Map<String, Any> = map(0)
+        private fun map(depth: Int): Map<String, Any> {
+            if (depth > 64) throw IOException("KeyValues nesting too deep")
             val out = LinkedHashMap<String, Any>()
             while (true) {
                 skip()
-                if (i >= s.length) { if (top) return out else throw IOException("unclosed") }
-                if (s[i] == '}') { i++; return out }
-                val key = token()
+                if (i >= s.length) { if (depth == 0) return out else throw IOException("unclosed") }
+                if (s[i] == '}') {
+                    if (strict && depth == 0) throw IOException("Unexpected closing brace")
+                    i++
+                    return out
+                }
+                val key = token().let { if (strict) it.lowercase() else it }
+                if (strict && key in out) throw IOException("Duplicate key")
                 skip()
-                if (i < s.length && s[i] == '{') { i++; out[key] = map(top = false) } else out[key] = token()
+                if (i < s.length && s[i] == '{') { i++; out[key] = map(depth + 1) } else out[key] = token()
             }
         }
         private fun skip() {
@@ -150,6 +156,7 @@ object SteamPics {
                     if (s[i] == '\\' && i + 1 < s.length) { i++; b.append(when (s[i]) { 'n' -> '\n'; 't' -> '\t'; else -> s[i] }) } else b.append(s[i])
                     i++
                 }
+                if (strict && i == s.length) throw IOException("Unclosed string")
                 i++
                 return b.toString()
             }

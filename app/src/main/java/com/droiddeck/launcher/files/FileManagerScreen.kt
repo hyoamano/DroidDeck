@@ -22,6 +22,7 @@ fun FileManagerScreen(
     onPickAll: (File, Boolean) -> Unit = { _, _ -> },
     pickForGames: Boolean = false,
     onPick: ((File) -> Unit)? = null,
+    pickAction: (@Composable () -> Unit)? = null,
     onExit: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
@@ -31,5 +32,5 @@ fun FileManagerScreen(
     }
     if (!pickMode) state.onAddGame = { GameHandoff.send(context, it) }
     DisposableEffect(state) { onDispose { state.close() } }
-    ExplorerScreen(state, Modifier, onExit = onExit)
+    ExplorerScreen(state, Modifier, pickAction = pickAction, onExit = onExit)
 }

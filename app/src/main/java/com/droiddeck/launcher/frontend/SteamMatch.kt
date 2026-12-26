@@ -2,6 +2,7 @@ package com.droiddeck.launcher.frontend
 
 import android.content.Context
 import android.util.AtomicFile
+import com.droiddeck.launcher.remote.RemoteLibraries
 import org.json.JSONObject
 import java.io.File
 
@@ -39,12 +40,19 @@ object SteamMatch {
         try { out.write(json.toString().toByteArray()); atomic.finishWrite(out) } catch (e: Exception) { atomic.failWrite(out) }
     }
 
+    internal fun remoteAppId(context: Context, folder: File): Int? =
+        if (AddedGames.remoteFolder(context, folder)) RemoteLibraries(context).steam(folder)?.appId else null
+
+    internal fun fromFiles(context: Context, folder: File, exe: File): Match? {
+        val now = System.currentTimeMillis()
+        remoteAppId(context, folder)?.let { return Match(it, Certainty.FILES, "remote", now) }
+        val identity = runCatching { GameIdentifier.identify(exe) }.getOrNull() ?: return null
+        return identity.appId?.let { Match(it, Certainty.FILES, identity.source.name.lowercase(), now) }
+    }
+
     fun resolve(context: Context, key: String, exe: File, name: String, legacy: File? = null, search: ((String) -> Int?)? = null): Match {
         val now = System.currentTimeMillis()
-        val identity = runCatching { GameIdentifier.identify(exe) }.getOrNull()
-        identity?.appId?.let { id ->
-            return Match(id, Certainty.FILES, identity.source.name.lowercase(), now).also { put(context, key, it) }
-        }
+        fromFiles(context, File(key), exe)?.let { put(context, key, it); return it }
         val known = get(context, key)?.takeUnless { it.appId == GameIdentifier.SPACEWAR }
         if (known != null && known.certainty == Certainty.NAME) return known
         if (known != null && known.certainty == Certainty.NONE && now - known.checkedAt < RETRY_AFTER_MS) return known

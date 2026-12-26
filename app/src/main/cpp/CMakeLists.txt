@@ -16,6 +16,7 @@ add_subdirectory(thirdparty/dxbc)
 
 # Pin ZeroFG to a fixed revision instead of vendoring thousands of generated shader lines.
 include(FetchContent)
+add_subdirectory(remote)
 set(ZEROFG_VULKAN_HEADERS_DIR "${CMAKE_SYSROOT}/usr/include" CACHE PATH "" FORCE)
 set(ZEROFG_PREBUILT_SHADERS ON CACHE STRING "" FORCE)
 FetchContent_Declare(zerofg

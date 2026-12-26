@@ -8,6 +8,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
 import com.droiddeck.launcher.ui.PreviewCase
 import com.droiddeck.launcher.ui.PreviewHost
+import com.droiddeck.launcher.ui.RemotePickerButton
 import java.io.File
 
 private fun sampleFolder(context: Context): File {
@@ -39,7 +40,11 @@ private fun Explorer(grid: Boolean = false, pick: PickRequest? = null, window: B
             setUp(home)
         }
     }
-    ExplorerScreen(state, onExit = if (window) ({ }) else null)
+    ExplorerScreen(
+        state,
+        pickAction = if (pick?.forGames == true) ({ RemotePickerButton {} }) else null,
+        onExit = if (window) ({ }) else null,
+    )
 }
 
 private fun ExplorerState.entry(name: String) = tab.read.first { it.name == name }
@@ -53,5 +58,8 @@ internal val explorerPreviewCases: List<PreviewCase> = listOf(
     PreviewCase("files-tabs") { Explorer { newTab(Place.Folder(File(it, "Mods"))); showTab(sides[0], 0) } },
     PreviewCase("files-properties") { Explorer { dialog = ExplorerDialog.Properties(listOf(entry("Manual.pdf"))) } },
     PreviewCase("files-open-with") { Explorer { onAddGame = {}; dialog = ExplorerDialog.OpenWith(File(it, "Setup.exe")) } },
+    PreviewCase("remote-picker") {
+        Explorer(pick = PickRequest(false, listOf("exe"), "Add game", all = "Add all games in this folder", forGames = true) {})
+    },
     PreviewCase("files-pick-folder") { Explorer(pick = PickRequest(true, emptyList(), "Choose a ROMs folder") {}) },
 )

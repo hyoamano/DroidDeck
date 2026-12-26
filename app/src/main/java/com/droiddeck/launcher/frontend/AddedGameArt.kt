@@ -80,35 +80,50 @@ object AddedGameArt {
     private fun storeArt(context: Context, game: AddedGames.Game): BattleNet.Art? =
         if (game.source != Store.BATTLENET.id) null else game.storeId?.let(BattleNet::title)?.let { BattleNet.art(context, it) }
 
+    private class CachedArt(context: Context, game: AddedGames.Game) {
+        val dir = cacheDir(context, game)
+        private val steam by lazy(LazyThreadSafetyMode.NONE) {
+            SteamMatch.remoteAppId(context, game.folder)?.let { id ->
+                Library.SteamCacheImages(File(SessionPrefs.activeSteamRoot(context), "appcache/librarycache/$id"))
+            }
+        }
+
+        fun file(slot: Slot): File? =
+            File(dir, SteamGridDb.cacheName(slot)).takeIf { it.isFile } ?: steam?.find(slot)
+
+        fun described(slot: Slot): Pair<File, String>? {
+            val file = file(slot) ?: return null
+            if (file.parentFile != dir) return file to STEAM
+            val source = File(dir, "${file.name}.src").takeIf { it.isFile }?.readText()?.trim().orEmpty()
+            return file to source.ifEmpty { if (slot == Slot.ICON) SGDB else STEAM }
+        }
+    }
+
     fun resolve(context: Context, game: AddedGames.Game): Art {
         val own = local(game)
-        val cache = cacheDir(context, game)
+        val cache = CachedArt(context, game)
         val store = storeArt(context, game)
-        fun cached(name: String) = File(cache, name).takeIf { it.isFile }
         return Art(
-            portrait = chosen(cache, Slot.COVER) ?: own.portrait ?: store?.cover ?: cached("p.jpg") ?: exeArt(context, game, cover = true),
-            header = chosen(cache, Slot.WIDE) ?: own.header ?: store?.header ?: cached("header.jpg") ?: exeArt(context, game, cover = false),
-            hero = chosen(cache, Slot.BACKGROUND) ?: own.hero ?: store?.header ?: cached("hero.jpg"),
-            logo = chosen(cache, Slot.LOGO) ?: own.logo ?: cached("logo.png"),
-            icon = chosen(cache, Slot.ICON) ?: own.icon ?: cached("icon-sgdb.png") ?: exeIcon(context, game),
+            portrait = chosen(cache.dir, Slot.COVER) ?: own.portrait ?: store?.cover ?: cache.file(Slot.COVER) ?: exeArt(context, game, cover = true),
+            header = chosen(cache.dir, Slot.WIDE) ?: own.header ?: store?.header ?: cache.file(Slot.WIDE) ?: exeArt(context, game, cover = false),
+            hero = chosen(cache.dir, Slot.BACKGROUND) ?: own.hero ?: store?.header ?: cache.file(Slot.BACKGROUND),
+            logo = chosen(cache.dir, Slot.LOGO) ?: own.logo ?: cache.file(Slot.LOGO),
+            icon = chosen(cache.dir, Slot.ICON) ?: own.icon ?: cache.file(Slot.ICON) ?: exeIcon(context, game),
         )
     }
 
     fun describe(context: Context, game: AddedGames.Game): List<SlotState> {
         val own = local(game)
-        val cache = cacheDir(context, game)
+        val cache = CachedArt(context, game)
         val store = storeArt(context, game)
-        fun cached(name: String): Pair<File, String>? = File(cache, name).takeIf { it.isFile }?.let { f ->
-            f to (File(cache, "$name.src").takeIf { it.isFile }?.readText()?.trim()?.takeIf { it.isNotEmpty() } ?: STEAM)
-        }
         return Slot.values().map { slot ->
-            chosen(cache, slot)?.let { return@map SlotState(slot, it, chosenSource(context, game, slot).first.ifEmpty { FILE }, true) }
+            chosen(cache.dir, slot)?.let { return@map SlotState(slot, it, chosenSource(context, game, slot).first.ifEmpty { FILE }, true) }
             val auto: Pair<File, String>? = when (slot) {
-                Slot.COVER -> own.portrait?.let { it to FOLDER } ?: store?.cover?.let { it to AUTO } ?: cached("p.jpg") ?: exeArt(context, game, cover = true)?.let { it to EXE }
-                Slot.WIDE -> own.header?.let { it to FOLDER } ?: store?.header?.let { it to AUTO } ?: cached("header.jpg") ?: exeArt(context, game, cover = false)?.let { it to EXE }
-                Slot.BACKGROUND -> own.hero?.let { it to FOLDER } ?: store?.header?.let { it to AUTO } ?: cached("hero.jpg")
-                Slot.LOGO -> own.logo?.let { it to FOLDER } ?: cached("logo.png")
-                Slot.ICON -> own.icon?.let { it to FOLDER } ?: File(cache, "icon-sgdb.png").takeIf { it.isFile }?.let { it to SGDB }
+                Slot.COVER -> own.portrait?.let { it to FOLDER } ?: store?.cover?.let { it to AUTO } ?: cache.described(slot) ?: exeArt(context, game, cover = true)?.let { it to EXE }
+                Slot.WIDE -> own.header?.let { it to FOLDER } ?: store?.header?.let { it to AUTO } ?: cache.described(slot) ?: exeArt(context, game, cover = false)?.let { it to EXE }
+                Slot.BACKGROUND -> own.hero?.let { it to FOLDER } ?: store?.header?.let { it to AUTO } ?: cache.described(slot)
+                Slot.LOGO -> own.logo?.let { it to FOLDER } ?: cache.described(slot)
+                Slot.ICON -> own.icon?.let { it to FOLDER } ?: cache.described(slot)
                     ?: exeIcon(context, game)?.let { it to EXE }
             }
             SlotState(slot, auto?.first, auto?.second ?: AUTO, false)
@@ -263,17 +278,17 @@ object AddedGameArt {
 
     internal fun missing(context: Context, game: AddedGames.Game): Set<Slot> {
         val own = local(game)
-        val cache = cacheDir(context, game)
+        val cache = CachedArt(context, game)
         val store = storeArt(context, game)
-        fun has(slot: Slot, mine: File?, cached: String) = chosen(cache, slot) != null || mine != null || File(cache, cached).isFile
         return Slot.values().filterNot { slot ->
-            when (slot) {
-                Slot.COVER -> has(slot, own.portrait ?: store?.cover, "p.jpg")
-                Slot.WIDE -> has(slot, own.header ?: store?.header, "header.jpg")
-                Slot.BACKGROUND -> has(slot, own.hero ?: store?.header, "hero.jpg")
-                Slot.LOGO -> has(slot, own.logo, "logo.png")
-                Slot.ICON -> has(slot, own.icon, "icon-sgdb.png")
+            val local = when (slot) {
+                Slot.COVER -> own.portrait ?: store?.cover
+                Slot.WIDE -> own.header ?: store?.header
+                Slot.BACKGROUND -> own.hero ?: store?.header
+                Slot.LOGO -> own.logo
+                Slot.ICON -> own.icon
             }
+            local != null || chosen(cache.dir, slot) != null || cache.file(slot) != null
         }.toSet()
     }
 
@@ -370,13 +385,11 @@ object AddedGameArt {
         val recorded = SteamMatch.get(context, game.folder.path)?.takeIf { it.appId != null }
         val legacy = runCatching { File(cache, "steam-appid").readText().trim().toInt() }.getOrNull()?.takeIf { it > 0 }
         val before = recorded?.appId ?: legacy ?: return false
-        val identity = runCatching { GameIdentifier.identify(game.exe) }.getOrNull()
+        val identity = SteamMatch.fromFiles(context, game.folder, game.exe)
         val now = identity?.appId
         val fromFiles = recorded?.certainty == SteamMatch.Certainty.FILES || before == GameIdentifier.SPACEWAR
         if (now == before || (now == null && !fromFiles)) return false
-        SteamMatch.put(context, game.folder.path,
-            if (identity != null && now != null) SteamMatch.Match(now, SteamMatch.Certainty.FILES, identity.source.name.lowercase(), System.currentTimeMillis())
-            else SteamMatch.Match(null, SteamMatch.Certainty.NONE, "", 0))
+        SteamMatch.put(context, game.folder.path, identity ?: SteamMatch.Match(null, SteamMatch.Certainty.NONE, "", 0))
         val dropped = Slot.values().filter { File(cache, SteamGridDb.cacheName(it)).delete() }.toSet()
         Slot.values().forEach { File(cache, SteamGridDb.cacheName(it) + ".src").delete() }
         listOf("sgdb-id", "steam-appid", EXTRAS_TRIED).forEach { File(cache, it).delete() }

@@ -73,6 +73,20 @@ class SteamColdLaunchTest(unittest.TestCase):
     def hand_offs(self, result):
         return [l for l in result.stdout.splitlines() if "launching the requested game" in l]
 
+    def test_shortcut_imported_during_cold_start_launches_the_new_appid(self):
+        config = self.root / "Steam/userdata/123/config"
+        config.mkdir(parents=True)
+        routes = config / ".droiddeck-routes.json"
+        routes.write_text('{"3551182975":1145350}')
+        (self.bin / "droiddeck-steam-shortcuts").symlink_to(SESSION.with_name("droiddeck-steam-shortcuts"))
+        self.block = 'steam_root="$HOME/Steam"\n' + self.block
+        self.run_launch(SHORTCUT, focus="769 4242")
+        self.assertEqual("1145350", (self.launch_dir / "steam-game").read_text().strip())
+        routes.write_text('{}')
+        self.focus_count.unlink()
+        self.run_launch(SHORTCUT, focus="769 4242")
+        self.assertEqual(SHORTCUT, (self.launch_dir / "steam-game").read_text().strip())
+
     def test_a_shortcut_that_takes_focus_is_handed_over_once_without_waiting_for_the_overview(self):
         result = self.run_launch(SHORTCUT, focus="769 4242")
         self.assertEqual(SHORTCUT, (self.launch_dir / "steam-game").read_text().strip())

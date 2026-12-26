@@ -43,6 +43,9 @@ class ImportsTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        home = patch.dict(os.environ, HOME=str(self.root))
+        home.start()
+        self.addCleanup(home.stop)
         self.steam = self.root / 'Steam'
         self.acct = self.steam / 'userdata/123'
         self.folder = self.root / 'Games/Example'
@@ -57,6 +60,148 @@ class ImportsTest(unittest.TestCase):
                           dict(account=account, owned={'42': owned},
                                candidates={str(self.folder): 42},
                                sources={str(self.folder): imports.source_stamp(self.game)}))
+
+    def test_remote_appid_is_a_hint_and_still_needs_ownership(self):
+        self.game["remoteSteamId"] = 42
+        (self.folder / "steam_appid.txt").write_text("555")
+        self.assertEqual(42, imports.identify(self.game))
+        self.snapshot(owned=False)
+        self.assertEqual(([self.game], {}), imports.route(self.steam, self.acct, [self.game]))
+        self.snapshot()
+        self.exe.touch()
+        self.assertEqual(([], {str(self.game["appid"]): 42}), imports.route(self.steam, self.acct, [self.game]))
+        self.game["remoteSteamId"] = 43
+        self.assertEqual(([self.game], {}), imports.route(self.steam, self.acct, [self.game]))
+
+    def test_remote_text_keeps_the_custom_shortcut_across_sessions(self):
+        self.game["remoteSteamId"] = 42
+        self.snapshot()
+        self.assertEqual(([], {str(self.game["appid"]): 42}), imports.route(self.steam, self.acct, [self.game]))
+        (self.folder / "steam_appid.txt").write_text("\ufeff42\r\n")
+        for _ in range(2):
+            self.assertEqual(([self.game], {}), imports.route(self.steam, self.acct, [self.game]))
+        self.assertFalse((self.steam / "steamapps/appmanifest_42.acf").exists())
+        self.assertFalse((self.steam / "steamapps/common/DroidDeck-42").is_symlink())
+        self.assertTrue(self.exe.is_file())
+        del self.game["remoteSteamId"]
+        self.assertFalse(imports.remote_shortcut(self.game))
+
+    def remote_install(self):
+        self.game.update(remoteSteamId=42, remoteManifest={
+            "appid": "42", "buildid": "123",
+            "InstalledDepots": {"43": {"manifest": "18446744073709551614", "size": "618", "dlcappid": "44"}},
+            "SharedDepots": {"45": "46"}, "SizeOnDisk": "61812860703",
+            "UserConfig": {"language": "schinese"}, "MountedConfig": {"language": "schinese"},
+        })
+        (self.folder / "steam_appid.txt").write_text("42")
+        return self.steam / "steamapps/appmanifest_42.acf"
+
+    def test_remote_build_beats_text_only_after_ownership_and_refreshes(self):
+        manifest = self.remote_install()
+        self.snapshot(owned=False)
+        self.assertEqual(([self.game], {}), imports.route(self.steam, self.acct, [self.game]))
+        self.assertFalse(manifest.exists())
+        self.snapshot()
+        self.assertEqual(([], {str(self.game["appid"]): 42}), imports.route(self.steam, self.acct, [self.game]))
+        for pair in ('"installdir" "DroidDeck-42"', '"buildid" "123"', '"manifest" "18446744073709551614"',
+                     '"dlcappid" "44"', '"45" "46"', '"AutoUpdateBehavior" "1"'):
+            self.assertIn(pair, manifest.read_text())
+        self.assertIn('"SizeOnDisk" "61812860703"', manifest.read_text())
+        self.assertEqual(2, manifest.read_text().count('"language" "schinese"'))
+        self.game["remoteManifest"]["buildid"] = "124"
+        imports.route(self.steam, self.acct, [self.game])
+        self.assertRegex(manifest.read_text(), r'"buildid"\s+"124"')
+        self.game["remoteManifest"]["InstalledDepots"]["43"]["manifest"] = "987"
+        imports.route(self.steam, self.acct, [self.game])
+        self.assertRegex(manifest.read_text(), r'"manifest"\s+"987"')
+        del self.game["remoteManifest"]
+        self.assertEqual(([self.game], {}), imports.route(self.steam, self.acct, [self.game]))
+        self.assertFalse(manifest.exists())
+        self.assertTrue(self.exe.is_file())
+
+    def test_remote_acf_uses_confirmed_account_ownership_before_a_folder_is_probed(self):
+        manifest = self.remote_install()
+        for account, owned in [('456', True), ('123', False)]:
+            imports.save_json(self.acct / 'config' / imports.STATE, dict(account=account, owned={'42': owned}))
+            self.assertEqual(([self.game], {}), imports.route(self.steam, self.acct, [self.game]))
+            self.assertFalse(manifest.exists())
+        imports.save_json(self.acct / 'config' / imports.STATE, dict(account='123', owned={'42': True}))
+        self.assertEqual(([], {str(self.game['appid']): 42}), imports.route(self.steam, self.acct, [self.game]))
+        self.assertIn('"buildid" "123"', manifest.read_text())
+
+    def test_remote_reimport_replaces_only_a_removed_remote_link(self):
+        manifest = self.remote_install()
+        mount = self.root / "remote"
+        old = mount / "old-id/Example"
+        new = mount / "new-id/Example"
+        new.parent.mkdir(parents=True)
+        self.folder.rename(new)
+        self.game.update(folder=str(new), exe=str(new / self.exe.name), dir=str(new))
+        link = manifest.parent / "common/DroidDeck-42"
+        link.parent.mkdir(parents=True)
+        imports.save_json(self.acct / 'config' / imports.STATE, dict(account='123', owned={'42': True}))
+        with patch.object(imports, "REMOTE_ROOT", mount):
+            for other in (self.folder, old):
+                old.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(other)
+                self.assertEqual(([self.game], {}), imports.route(self.steam, self.acct, [self.game]))
+                self.assertEqual(other, link.readlink())
+                link.unlink()
+            shutil.rmtree(old.parent)
+            link.symlink_to(old)
+            self.assertEqual(([], {str(self.game["appid"]): 42}), imports.route(self.steam, self.acct, [self.game]))
+            self.assertEqual(new, link.readlink())
+            self.assertIn('"buildid" "123"', manifest.read_text())
+
+    def test_remote_acf_without_an_executable_is_not_seeded(self):
+        manifest = self.remote_install()
+        self.snapshot()
+        self.exe.unlink()
+        self.assertEqual(([self.game], {}), imports.route(self.steam, self.acct, [self.game]))
+        self.assertFalse(manifest.exists())
+
+    def test_remote_build_respects_local_install_and_downloads(self):
+        manifest = self.remote_install()
+        self.snapshot()
+        imports.route(self.steam, self.acct, [self.game])
+        original = manifest.read_text()
+        staging = self.steam / "steamapps/downloading/42"
+        staging.mkdir(parents=True)
+        self.game["remoteManifest"]["buildid"] = "124"
+        imports.route(self.steam, self.acct, [self.game])
+        self.assertEqual(original, manifest.read_text())
+        staging.rmdir()
+        manifest.write_text('"AppState" { "installdir" "Local" }')
+        imports.route(self.steam, self.acct, [self.game])
+        self.assertEqual('"AppState" { "installdir" "Local" }', manifest.read_text())
+
+    def test_remote_refresh_preserves_steam_managed_fields(self):
+        manifest = self.remote_install()
+        self.snapshot()
+        imports.route(self.steam, self.acct, [self.game])
+        generated = manifest.read_text()
+        self.assertTrue(generated.endswith('}\n'))
+        edited = generated[:-2] + '    "LastPlayed" "100"\n}\n'
+        manifest.write_text(edited)
+        imports.route(self.steam, self.acct, [self.game])
+        self.assertEqual(edited, manifest.read_text())
+        self.game["remoteManifest"]["buildid"] = "125"
+        imports.route(self.steam, self.acct, [self.game])
+        self.assertRegex(manifest.read_text(), r'"LastPlayed"\s+"100"')
+        self.assertRegex(manifest.read_text(), r'"buildid"\s+"125"')
+
+    def test_remote_build_invalid_or_wrong_id_keeps_shortcut(self):
+        for bad in ({"appid": "43"}, {"buildid": "0"}, {"InstalledDepots": {}},
+                    {"InstalledDepots": {"43": {"manifest": '123"'}}}):
+            manifest = self.remote_install()
+            self.game["remoteManifest"].update(bad)
+            self.snapshot()
+            self.assertEqual(([self.game], {}), imports.route(self.steam, self.acct, [self.game]))
+            self.assertFalse(manifest.exists())
+
+    def test_remote_hint_rejects_invalid_values(self):
+        for value in (True, "42", -1, 0, 480, 2**31):
+            self.assertIsNone(imports.remote_steam_id(dict(remoteSteamId=value)))
 
     def test_owned_uses_real_id_and_registers_installed_files(self):
         self.snapshot()
@@ -385,6 +530,66 @@ class ImportsTest(unittest.TestCase):
         self.assertEqual(0, self.run_watch(3).call_count)
         self.assertEqual(0, self.asked.call_count)
 
+    def test_later_survives_a_successful_route_and_a_missing_route_next_session(self):
+        self.run_watch(1, answer=False)
+        self.run_watch(1, routes={'1': 42})
+        self.run_watch(1, routes={})
+        self.asked.assert_not_called()
+        pending = imports.unimported(self.steam, dict(account='123', owned={'42': True, '99': True}),
+                                     {'game': 42, 'other': 99})
+        self.assertEqual([99], pending)
+        self.assertEqual([42], imports.unimported(self.steam, dict(account='456', owned={'42': True}), {'game': 42}))
+
+    def test_installed_game_needs_no_route_to_suppress_a_restart(self):
+        self.remote_install()
+        self.snapshot()
+        imports.route(self.steam, self.acct, [self.game])
+        self.run_watch(1, routes={})
+        self.asked.assert_not_called()
+
+    def test_missing_install_folder_does_not_count_as_registration(self):
+        manifest = self.steam / 'steamapps/appmanifest_42.acf'
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text('"AppState" { "appid" "42" "StateFlags" "4" "installdir" "Missing" }')
+        self.run_watch(1, routes={})
+        self.asked.assert_called_once()
+
+    def test_direct_launch_probes_ownership_without_a_restart_question(self):
+        with patch.dict(os.environ, DD_STEAM_GAME_LAUNCH='1'):
+            self.run_watch(1)
+        self.asked.assert_not_called()
+        self.assertTrue(imports.read_json(self.acct / 'config' / imports.STATE, {})['owned']['42'])
+        self.run_watch(1)
+        self.asked.assert_called_once()
+
+    def test_steam_ui_launch_blocks_prompt_before_wine_starts(self):
+        log = self.steam / "logs/console_log.txt"
+        log.parent.mkdir(parents=True)
+        log.write_text("GameAction [AppID 50, ActionID 1] : LaunchApp changed task to Completed\n")
+        def probe(*args, **kwargs):
+            with log.open("a") as output:
+                output.write("GameAction [AppID 50, ActionID 2] : LaunchApp changed task to CheckShaderDepotManifest\n")
+            return Mock(returncode=0, stdout='DROIDDECK_OWNERSHIP={"account":"123","owned":{"42":true}}')
+        self.run_watch(1, results=probe)
+        self.asked.assert_not_called()
+        self.run_watch(1)
+        self.asked.assert_called_once()
+
+    def test_offline_watcher_removes_a_previous_sessions_request(self):
+        folder = self.root / '.cache/droiddeck'
+        folder.mkdir(parents=True)
+        request = folder / 'steam-import.json'
+        request.write_text('{"token":"old","games":["Old"]}')
+        with patch.dict(os.environ, DD_STEAM_OFFLINE='1'):
+            imports.watch(self.steam, self.root / 'missing.json')
+        self.assertFalse(request.exists())
+
+    def test_question_is_withdrawn_if_a_game_starts_before_the_answer(self):
+        with patch.object(imports, 'game_running', return_value=True):
+            waits = []
+            self.assertFalse(imports.ask_restart(['Example'], timeout=3, clock=iter(range(20)).__next__, sleep=waits.append))
+            self.assertEqual([], waits)
+
     def test_a_download_started_while_asking_leaves_the_import_for_the_next_start(self):
         self.assertEqual(0, self.run_watch(3, started=True).call_count)
         self.assertEqual(1, self.asked.call_count)
@@ -395,10 +600,12 @@ class ImportsTest(unittest.TestCase):
         replies = []
         def sleep(_):
             ask = json.loads((folder / 'steam-import.json').read_text())
+            self.assertEqual('session-7', ask['session'])
             replies.append(ask['games'])
             (folder / 'steam-import.answer').write_text(json.dumps(dict(token=ask['token'], choice=choice)))
         for choice, expected in (('now', True), ('later', False)):
-            with patch.dict(os.environ, HOME=str(home)):
+            with patch.dict(os.environ, HOME=str(home), DD_DEBUG_DIR='/logs/session-7'), \
+                 patch.object(imports, 'game_running', return_value=False):
                 self.assertEqual(expected, imports.ask_restart(['Example'], clock=iter(range(100)).__next__, sleep=sleep))
             self.assertFalse((folder / 'steam-import.json').exists())
             self.assertFalse((folder / 'steam-import.answer').exists())

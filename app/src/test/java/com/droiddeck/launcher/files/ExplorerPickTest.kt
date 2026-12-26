@@ -14,6 +14,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.droiddeck.launcher.R
 import com.droiddeck.launcher.ui.PickKind
+import com.droiddeck.launcher.ui.RemotePickerButton
 import com.droiddeck.launcher.ui.createRobolectricComposeRule
 import org.junit.Assert.assertEquals
 import org.junit.Assume.assumeTrue
@@ -55,12 +56,28 @@ class ExplorerPickTest {
         var picked: File? = null
         val folder = gameFolder()
         show(folder) { picked = it }
+        compose.onNodeWithText(ctx.getString(R.string.remote_library)).assertDoesNotExist()
         compose.onNodeWithText("Other.EXE").assertExists()
         compose.onNodeWithText("notes.txt").assertDoesNotExist()
         compose.onNodeWithText("cover.jpg").assertDoesNotExist()
         compose.onNodeWithText("game.exe").performClick()
         compose.waitForIdle()
         assertEquals(File(folder, "game.exe"), picked)
+    }
+
+    @Test fun remotePickerDoesNotReplaceLocalActions() {
+        allFilesAccess(true)
+        val folder = gameFolder()
+        compose.setContent {
+            FileManagerScreen(
+                pickMode = true, initialDir = folder, pickExtensions = PickKind.EXE.extensions.toList(),
+                pickAll = "Add all", pickForGames = true, pickAction = { RemotePickerButton {} },
+            )
+        }
+        compose.waitUntil(10_000) { compose.onAllNodes(hasText("game.exe")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Add all").assertExists()
+        compose.onNodeWithText(ctx.getString(R.string.remote_library)).performClick()
+        compose.onNodeWithText(ctx.getString(R.string.remote_intro)).assertExists()
     }
 
     @Test fun `the whole folder can be added at once`() {

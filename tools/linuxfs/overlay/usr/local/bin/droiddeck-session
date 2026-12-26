@@ -2288,6 +2288,10 @@ case $mode in
     [ -n "${DD_DESKTOP:-}" ] || dd_job _dd_job_properties
     steam_hold_launch() {
       local game=$1 shortcut= waited=0 status=0
+      if [ "${#game}" -gt 10 ] && [ -n "${steam_root:-}" ]; then
+        local routed
+        routed=$(droiddeck-steam-shortcuts --launch-id "$steam_root" "$game") && game=${routed:-$game}
+      fi
       _dd_focused() { xprop -root GAMESCOPE_FOCUSED_APP 2>/dev/null | sed -n 's/.*= *//p'; }
       _dd_starting() { pgrep -f "reaper SteamLaunch AppId=$(((game >> 32) & 0xffffffff))( |$)" >/dev/null 2>&1; }
       _dd_hand_off() {

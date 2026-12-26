@@ -25,6 +25,48 @@ class SteamImportPromptTest {
         assertEquals(SteamImportPrompt.Ask("7", listOf("Absolum", "Hades")), SteamImportPrompt.read(root))
     }
 
+    @Test fun requestsAreScopedToTheCurrentSteamSession() {
+        val root = temp.newFolder()
+        val previous = SessionState.sessionId
+        try {
+            SessionState.sessionId = "second"
+            ask(root, """{"token":"1","games":["Example"]}""")
+            assertNull(SteamImportPrompt.read(root))
+            ask(root, """{"token":"1","session":"first","games":["Example"]}""")
+            assertNull(SteamImportPrompt.read(root))
+            ask(root, """{"token":"2","session":"second","games":["Example"]}""")
+            assertEquals("2", SteamImportPrompt.read(root)?.token)
+        } finally {
+            SessionState.sessionId = previous
+        }
+    }
+
+    @Test fun aQueuedOrActiveGameSuppressesEvenAnExistingQuestion() {
+        val root = temp.newFolder()
+        val previous = SessionState.gameId
+        val pending = SessionState.gameLaunchPending
+        try {
+            ask(root, """{"token":"2","games":["Example"]}""")
+            SessionState.gameLaunchPending = true
+            assertNull(SteamImportPrompt.read(root))
+            SessionState.gameLaunchPending = false
+            SessionState.gameId = "2050650"
+            assertNull(SteamImportPrompt.read(root))
+        } finally {
+            SessionState.gameId = previous
+            SessionState.gameLaunchPending = pending
+        }
+    }
+
+    @Test fun anAnsweredRequestIsIgnoredEvenAfterReopeningTheActivity() {
+        val root = temp.newFolder()
+        ask(root, """{"token":"2","games":["Example"]}""")
+        SteamImportPrompt.answer(root, "2", false)
+        assertNull(SteamImportPrompt.read(root))
+        ask(root, """{"token":"3","games":["Other"]}""")
+        assertEquals("3", SteamImportPrompt.read(root)?.token)
+    }
+
     @Test fun noRequestOrABrokenOneIsIgnored() {
         val root = temp.newFolder()
         assertNull(SteamImportPrompt.read(root))

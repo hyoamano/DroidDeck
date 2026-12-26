@@ -115,6 +115,8 @@ int unlink(const char *pathname) {
     char stable[PATH_MAX];
     int alias = pathname && ctx_sock_stable_path(pathname, stable, sizeof(stable));
     const char *target = alias ? stable : rewrite_path(pathname, buf, sizeof(buf));
+    int overlay = overlay_mutate('D', AT_FDCWD, target, -1, NULL, 0);
+    if (overlay != -2) return overlay;
     if (!alias) unlink_mapped_unix_socket(target);
     dev_t hl_dev = 0;
     ino_t hl_ino = 0;
@@ -138,6 +140,8 @@ int unlinkat(int dirfd, const char *pathname, int flags) {
     char stable[PATH_MAX];
     int alias = pathname && ctx_sock_stable_path(pathname, stable, sizeof(stable));
     const char *target = alias ? stable : ((pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname);
+    int overlay = overlay_mutate('D', dirfd, target, -1, NULL, flags == AT_REMOVEDIR ? 1 : flags ? 2 : 0);
+    if (overlay != -2) return overlay;
     if (alias) dirfd = AT_FDCWD;
     dev_t hl_dev = 0;
     ino_t hl_ino = 0;
@@ -161,6 +165,8 @@ int rmdir(const char *pathname) {
     if (!orig_rmdir) orig_rmdir = (int (*)(const char *))dlsym(RTLD_NEXT, "rmdir");
     char buf[PATH_MAX];
     const char *target = rewrite_path(pathname, buf, sizeof(buf));
+    int overlay = overlay_mutate('D', AT_FDCWD, target, -1, NULL, 1);
+    if (overlay != -2) return overlay;
     int ret = orig_rmdir(target);
     if (ret != 0 && refused_in_repaired_dir(AT_FDCWD, target)) ret = orig_rmdir(target);
     return ret;
@@ -288,6 +294,8 @@ int mkdir(const char *pathname, mode_t mode) {
     if (!orig_mkdir) orig_mkdir = (int (*)(const char *, mode_t))dlsym(RTLD_NEXT, "mkdir");
     char buf[PATH_MAX];
     const char *target = rewrite_path(pathname, buf, sizeof(buf));
+    int overlay = overlay_mutate('M', AT_FDCWD, target, -1, NULL, 0);
+    if (overlay != -2) return overlay;
     int ret = orig_mkdir(target, mode | NEW_DIR_OWNER_RIGHTS);
     if (ret != 0 && refused_in_repaired_dir(AT_FDCWD, target)) ret = orig_mkdir(target, mode | NEW_DIR_OWNER_RIGHTS);
     return ret;
@@ -300,6 +308,8 @@ int mkdirat(int dirfd, const char *pathname, mode_t mode) {
     DDNATV_AT_REMAP(dirfd, pathname);
     char buf[PATH_MAX];
     const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    int overlay = overlay_mutate('M', dirfd, target, -1, NULL, 0);
+    if (overlay != -2) return overlay;
     int ret = orig_mkdirat(dirfd, target, mode | NEW_DIR_OWNER_RIGHTS);
     if (ret != 0 && refused_in_repaired_dir(dirfd, target)) ret = orig_mkdirat(dirfd, target, mode | NEW_DIR_OWNER_RIGHTS);
     return ret;
@@ -359,6 +369,8 @@ int rename(const char *oldpath, const char *newpath) {
     char buf2[PATH_MAX];
     const char *target_old = rewrite_path(oldpath, buf1, sizeof(buf1));
     const char *target_new = rewrite_path(newpath, buf2, sizeof(buf2));
+    int overlay = overlay_mutate('R', AT_FDCWD, target_old, AT_FDCWD, target_new, 0);
+    if (overlay != -2) return overlay;
     dev_t hl_dev = 0;
     ino_t hl_ino = 0;
     int hardlinked = lookup_emulated_hardlink_at(AT_FDCWD, target_new, &hl_dev, &hl_ino);
@@ -388,6 +400,8 @@ int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpat
     char buf2[PATH_MAX];
     const char *target_old = (oldpath && oldpath[0] == '/') ? rewrite_path(oldpath, buf1, sizeof(buf1)) : oldpath;
     const char *target_new = (newpath && newpath[0] == '/') ? rewrite_path(newpath, buf2, sizeof(buf2)) : newpath;
+    int overlay = overlay_mutate('R', olddirfd, target_old, newdirfd, target_new, 0);
+    if (overlay != -2) return overlay;
     dev_t hl_dev = 0;
     ino_t hl_ino = 0;
     int hardlinked = lookup_emulated_hardlink_at(newdirfd, target_new, &hl_dev, &hl_ino);
@@ -411,7 +425,10 @@ int renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpa
     static int (*orig_renameat2)(int, const char *, int, const char *, unsigned int) = NULL;
     if (!orig_renameat2) {
         orig_renameat2 = (int (*)(int, const char *, int, const char *, unsigned int))dlsym(RTLD_NEXT, "renameat2");
-        if (!orig_renameat2) return renameat(olddirfd, oldpath, newdirfd, newpath);
+        if (!orig_renameat2) {
+            if (flags) { errno = ENOSYS; return -1; }
+            return renameat(olddirfd, oldpath, newdirfd, newpath);
+        }
     }
     DDNATV_AT_REMAP_NAMED(olddirfd, oldpath, ddnatv_at_old);
     DDNATV_AT_REMAP_NAMED(newdirfd, newpath, ddnatv_at_new);
@@ -419,6 +436,8 @@ int renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpa
     char buf2[PATH_MAX];
     const char *target_old = (oldpath && oldpath[0] == '/') ? rewrite_path(oldpath, buf1, sizeof(buf1)) : oldpath;
     const char *target_new = (newpath && newpath[0] == '/') ? rewrite_path(newpath, buf2, sizeof(buf2)) : newpath;
+    int overlay = overlay_mutate('R', olddirfd, target_old, newdirfd, target_new, flags);
+    if (overlay != -2) return overlay;
     dev_t hl_dev = 0;
     ino_t hl_ino = 0;
     // RENAME_EXCHANGE keeps both files, so nothing is replaced.
@@ -631,6 +650,7 @@ int symlink(const char *target, const char *linkpath) {
     if (!orig_symlink) orig_symlink = (int (*)(const char *, const char *))dlsym(RTLD_NEXT, "symlink");
     char pbuf[PATH_MAX], tbuf[PATH_MAX];
     const char *newlink = rewrite_path(linkpath, pbuf, sizeof(pbuf));
+    if (overlay_path(AT_FDCWD, newlink)) { errno = EPERM; return -1; }
     const char *newtarget = (target && target[0] == '/') ? rewrite_path(target, tbuf, sizeof(tbuf)) : target;
     int ret = orig_symlink ? orig_symlink(newtarget, newlink) : -1;
     if (ret != 0 && orig_symlink && refused_in_repaired_dir(AT_FDCWD, newlink)) ret = orig_symlink(newtarget, newlink);
@@ -644,6 +664,7 @@ int symlinkat(const char *target, int newdirfd, const char *linkpath) {
     DDNATV_AT_REMAP(newdirfd, linkpath);
     char pbuf[PATH_MAX], tbuf[PATH_MAX];
     const char *newlink = (linkpath && linkpath[0] == '/') ? rewrite_path(linkpath, pbuf, sizeof(pbuf)) : linkpath;
+    if (overlay_path(newdirfd, newlink)) { errno = EPERM; return -1; }
     const char *newtarget = (target && target[0] == '/') ? rewrite_path(target, tbuf, sizeof(tbuf)) : target;
     int ret = orig_symlinkat ? orig_symlinkat(newtarget, newdirfd, newlink) : -1;
     if (ret != 0 && orig_symlinkat && refused_in_repaired_dir(newdirfd, newlink)) ret = orig_symlinkat(newtarget, newdirfd, newlink);
@@ -659,6 +680,7 @@ int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
     char obuf[PATH_MAX], nbuf[PATH_MAX];
     const char *rold = (oldpath && oldpath[0] == '/') ? rewrite_path(oldpath, obuf, sizeof(obuf)) : oldpath;
     const char *rnew = (newpath && newpath[0] == '/') ? rewrite_path(newpath, nbuf, sizeof(nbuf)) : newpath;
+    if (overlay_path(olddirfd, rold) || overlay_path(newdirfd, rnew)) { errno = EPERM; return -1; }
     int ret = orig_linkat ? orig_linkat(olddirfd, rold, newdirfd, rnew, flags) : -1;
     if (ret != 0 && orig_linkat && refused_in_repaired_dir(newdirfd, rnew)) ret = orig_linkat(olddirfd, rold, newdirfd, rnew, flags);
     if (ret != 0 && (errno == EXDEV || errno == EPERM || errno == EACCES || errno == ENOTSUP || errno == ENOSYS)) {
@@ -720,6 +742,16 @@ int truncate(const char *path, off_t length) {
     if (!orig_truncate) orig_truncate = (int (*)(const char *, off_t))dlsym(RTLD_NEXT, "truncate");
     char buf[PATH_MAX];
     const char *target = rewrite_path_follow(path, buf, sizeof(buf));
+    if (length < 0) { errno = EINVAL; return -1; }
+    int fd = remote_open(AT_FDCWD, target, O_WRONLY | (length ? 0 : O_TRUNC));
+    if (fd == -1) return -1;
+    if (fd >= 0) {
+        int result = length ? ftruncate(fd, length) : 0;
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return result;
+    }
     return orig_truncate(target, length);
 }
 
@@ -888,6 +920,7 @@ __asm__(
     ".globl freopen64\n"   ".set freopen64, freopen\n"
     ".globl stat64\n"      ".set stat64, stat\n"
     ".globl lstat64\n"     ".set lstat64, lstat\n"
+    ".globl fstat64\n"     ".set fstat64, fstat\n"
     ".globl fstatat64\n"   ".set fstatat64, fstatat\n"
     ".globl truncate64\n"  ".set truncate64, truncate\n"
     ".globl statfs64\n"    ".set statfs64, statfs\n"

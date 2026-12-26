@@ -426,7 +426,23 @@ def install_art(acct, games):
         print("droiddeck-steam-shortcuts: %d piece(s) of art placed" % copied)
 
 
+def launch_id(steam_root, game):
+    acct = account_dir(steam_root)
+    if not acct or not re.fullmatch(r"[0-9]{11,20}", game) or int(game) & 0xffffffff != 0x02000000:
+        return game
+    try:
+        with open(os.path.join(acct, "config", ".droiddeck-routes.json"), encoding="utf-8") as f:
+            routes = json.load(f)
+    except (OSError, ValueError):
+        return game
+    appid = routes.get(str(int(game) >> 32)) if isinstance(routes, dict) else None
+    return str(appid) if type(appid) is int and 0 < appid < 0x80000000 else game
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--launch-id":
+        print(launch_id(sys.argv[2], sys.argv[3]))
+        return 0
     if len(sys.argv) < 3:
         print(__doc__)
         return 2

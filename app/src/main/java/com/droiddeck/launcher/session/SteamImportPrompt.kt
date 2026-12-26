@@ -8,10 +8,17 @@ object SteamImportPrompt {
 
     private fun folder(root: File) = File(root, "root/.cache/droiddeck")
 
+    fun gameRequested() = SessionState.gameLaunchPending || SessionState.gameId != null
+
+    private fun message(root: File, name: String) =
+        runCatching { JSONObject(File(folder(root), name).readText()) }.getOrNull()
+
     fun read(root: File): Ask? {
-        val text = runCatching { File(folder(root), "steam-import.json").readText() }.getOrNull() ?: return null
-        val json = runCatching { JSONObject(text) }.getOrNull() ?: return null
+        if (gameRequested()) return null
+        val json = message(root, "steam-import.json") ?: return null
+        if (json.optString("session") != SessionState.sessionId.orEmpty()) return null
         val token = json.optString("token").takeIf { it.isNotEmpty() } ?: return null
+        if (message(root, "steam-import.answer")?.optString("token") == token) return null
         val list = json.optJSONArray("games")
         val games = if (list == null) emptyList() else (0 until list.length()).mapNotNull { list.optString(it).takeIf(String::isNotBlank) }
         return Ask(token, games)

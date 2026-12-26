@@ -139,6 +139,7 @@ internal fun GamesDialogs(a: FrontEndActions, games: List<Library.SteamGame>) {
                 st.summary?.let { (list, _) -> st.summary = list to result.already }
             }
         },
+        onRemoteAdded = { a.onAddedGamesChanged(listOf(it.path)) },
         onPick = { a.onAddGameExe(it.path) },
         onDismiss = { st.adding = false },
     )

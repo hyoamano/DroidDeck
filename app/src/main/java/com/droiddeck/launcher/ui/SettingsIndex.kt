@@ -5,6 +5,7 @@ import androidx.annotation.StringRes
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import com.droiddeck.launcher.R
+import com.droiddeck.launcher.remote.installedRemoteProviders
 
 internal enum class SettingsSection(val key: String, @StringRes val title: Int) {
     OVERVIEW("overview", R.string.setup_tab_overview),
@@ -102,6 +103,8 @@ internal object SettingsIndex {
         s(SettingsSection.PERFORMANCE, R.string.perf_steam_ui_lite, "blur", "animations", "big picture", "slow", "mali"),
         s(SettingsSection.PERFORMANCE, R.string.perf_steam_download_pause, "downloads", "big picture", "slow", "lag"),
         s(SettingsSection.PERFORMANCE, R.string.shader_prep_title, "shader", "compile", "precompile", "pre-compile", "prepare", "fossilize", "cache", "stutter"),
+        s(SettingsSection.PERFORMANCE, R.string.remote_cache, "remote", "nas", "memory", "cache", "prefetch",
+            *installedRemoteProviders.protocols.map { it.id }.toTypedArray()),
         s(SettingsSection.PERFORMANCE, R.string.setup_clear_cached, "memory", "ram", "crash", "sleep", "killed"),
         s(SettingsSection.PERFORMANCE, R.string.setup_bg_limit, "memory", "ram", "background apps"),
         s(SettingsSection.PERFORMANCE, R.string.setup_adb_pair, "wireless", "debugging", "adb", "pair", "memory"),

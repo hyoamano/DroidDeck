@@ -1,0 +1,32 @@
+<resources>
+    <string name="remote_library">远程游戏库</string>
+    <string name="remote_intro">添加可信的远程库，按需读取游戏文件。安装目录中的修改仅保存在本机。</string>
+    <string name="remote_add">添加 %1$s 库</string>
+    <string name="remote_host">服务器名称或 IP 地址</string>
+    <string name="remote_share">共享名称</string>
+    <string name="remote_user">用户名（留空使用访客）</string>
+    <string name="remote_password">密码</string>
+    <string name="remote_connect">测试并保存</string>
+    <string name="remote_forget">移除连接</string>
+    <string name="remote_in_use">请先移除此库中已添加的游戏。</string>
+    <string name="remote_choose_folder">进入游戏目录，直接选择主程序。如果程序在子目录里，先点“使用此游戏目录”，再进入子目录选择 EXE。</string>
+    <string name="remote_use_folder">使用此游戏目录</string>
+    <string name="remote_choose_exe">从当前目录或子目录中选择游戏的 EXE 文件。</string>
+    <string name="remote_duplicate">这个游戏目录已在库中。</string>
+    <string name="remote_runtime">添加远程游戏前，请先安装原生 Linux 运行时。</string>
+    <string name="remote_error">请检查服务器、登录信息、目录权限和可用空间。</string>
+    <string name="remote_appid">Steam AppID</string>
+    <string name="remote_auto">自动识别</string>
+    <string name="remote_detected">%1$s（自动识别）</string>
+    <string name="remote_appid_hint">留空时优先读取 ACF 清单，其次读取 steam_appid.txt。开启新的 Steam 在线会话后，Steam 会验证游戏所有权。</string>
+    <string name="remote_invalid_id">请输入有效的 Steam 游戏 AppID。</string>
+    <string name="remote_manifest">appmanifest_%1$s.acf · 构建版本 %2$s</string>
+    <string name="remote_refresh">刷新远程目录</string>
+    <string name="remote_refreshed">远程目录已刷新。</string>
+    <string name="remote_refresh_failed">刷新失败，请检查远程连接及所选的 EXE 文件。</string>
+    <string name="remote_saved">已保存，重启 Steam 会话后生效。</string>
+    <string name="remote_save_failed">无法保存 Steam AppID。</string>
+    <string name="remote_cache">远程游戏内存缓存</string>
+    <string name="remote_cache_hint">所有远程库共用，用于小文件暂存、顺序预读和热点数据。下次启动会话时生效。</string>
+    <string name="remote_cache_mib">%1$d MiB</string>
+</resources>

@@ -1,0 +1,32 @@
+<resources>
+    <string name="remote_library">Remote game libraries</string>
+    <string name="remote_intro">Add a trusted remote library. Game files are read on demand. Changes to the installation folder are saved only on this device.</string>
+    <string name="remote_add">Add %1$s library</string>
+    <string name="remote_host">Server name or IP address</string>
+    <string name="remote_share">Share name</string>
+    <string name="remote_user">Username (blank for guest)</string>
+    <string name="remote_password">Password</string>
+    <string name="remote_connect">Test and save</string>
+    <string name="remote_forget">Forget connection</string>
+    <string name="remote_in_use">Remove the games from this library before forgetting it.</string>
+    <string name="remote_choose_folder">Open the game folder and select the main EXE. If it is in a subfolder, choose “Use this game folder” before browsing deeper.</string>
+    <string name="remote_use_folder">Use this game folder</string>
+    <string name="remote_choose_exe">Choose the game executable here or in a subfolder.</string>
+    <string name="remote_duplicate">This game folder is already in the library.</string>
+    <string name="remote_runtime">Install the native Linux runtime before adding a remote game.</string>
+    <string name="remote_error">Check the server, credentials, folder permissions and available space.</string>
+    <string name="remote_appid">Steam AppID</string>
+    <string name="remote_auto">Automatic</string>
+    <string name="remote_detected">%1$s (automatic)</string>
+    <string name="remote_appid_hint">Leave blank to detect the ID from an ACF manifest or steam_appid.txt. Steam checks ownership online during a new session.</string>
+    <string name="remote_invalid_id">Enter a valid Steam game AppID.</string>
+    <string name="remote_manifest">appmanifest_%1$s.acf · Build %2$s</string>
+    <string name="remote_refresh">Refresh remote folder</string>
+    <string name="remote_refreshed">Remote folder refreshed.</string>
+    <string name="remote_refresh_failed">Could not refresh the game. Check the remote connection and the selected EXE.</string>
+    <string name="remote_saved">Saved. Restart the Steam session to apply changes.</string>
+    <string name="remote_save_failed">Could not save the Steam AppID.</string>
+    <string name="remote_cache">Remote game memory cache</string>
+    <string name="remote_cache_hint">Shares RAM across remote libraries for small files, sequential reads and frequently used data. Applies next session.</string>
+    <string name="remote_cache_mib">%1$d MiB</string>
+</resources>

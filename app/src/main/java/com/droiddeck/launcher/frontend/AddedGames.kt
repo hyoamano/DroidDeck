@@ -2,6 +2,8 @@ package com.droiddeck.launcher.frontend
 
 import android.content.Context
 import android.util.Log
+import com.droiddeck.launcher.remote.RemoteLibraries
+import com.droiddeck.launcher.remote.RemoteTree
 import com.droiddeck.launcher.runtime.LinuxRuntime
 import org.json.JSONObject
 import com.droiddeck.launcher.session.GameStorage
@@ -248,7 +250,7 @@ object AddedGames {
         for (entry in addedEntries) {
             val folder = File(entry.folder)
             if (folder.path in removed || !folder.isDirectory) continue
-            if (StoreGameSidecar.read(folder)?.isInstalled == false) continue
+            if (!remoteFolder(context, folder) && StoreGameSidecar.read(folder)?.isInstalled == false) continue
             timed(folder) { scanGame(context, folder, out, single = entry, reuse = true) }
         }
         for (folder in libraryDepotInstalls(context)) if (folder.path !in removed) scanGame(context, folder, out, reuse = true)
@@ -297,6 +299,9 @@ object AddedGames {
         val id = appId ?: SessionPrefs.addedGameStoredAppId(app, folder.path)
         dropPendingLiveRestore(folder)
         SessionPrefs.setAddedGameRemoved(app, folder.path, true)
+        if (remoteFolder(app, folder)) {
+            RemoteLibraries(app).removeGame(folder)
+        }
         LibraryCache.save(app, LibraryCache.load(app).filterNot { it.library == Library.ADDED && it.gameFiles?.path == folder.path })
         Log.i(TAG, "games: remove $name took ${android.os.SystemClock.elapsedRealtime() - started}ms")
         AddedGamesPublisher.later(app) { if (id != null) com.droiddeck.launcher.stores.SteamLiveShortcuts.remove(app, id) }
@@ -362,6 +367,17 @@ object AddedGames {
     }
 
     private val EXE_BUILD = Regex("([-_. ](x64|x86|win64|win32|64|32|shipping))+$")
+
+    internal fun remoteFolder(context: Context, folder: File): Boolean =
+        folder.parentFile?.parentFile == File(LinuxRuntime.rootDir(context), RemoteTree.MOUNT)
+
+    internal fun registerRemote(context: Context, folder: File, exe: File) {
+        require(exe.isFile && guestPath(context, exe) != null)
+        SessionPrefs.setAddedGameExe(context, folder.path, exe.path)
+        AddedExes.put(context, AddedExes.Entry(folder.path, exe.path))
+        val game = checkNotNull(single(context, folder.path))
+        AddedGamesPublisher.later(context) { com.droiddeck.launcher.stores.SteamLiveShortcuts.sync(context, listOf(game)) { true } }
+    }
 
     fun addExe(context: Context, exe: File): AddResult {
         val app = context.applicationContext
@@ -679,22 +695,26 @@ object AddedGames {
 
     private fun scanGame(context: Context, folder: File, out: MutableList<Game>, single: AddedExes.Entry? = null, reuse: Boolean = false) {
         run {
-            val sidecar = StoreGameSidecar.read(folder)?.let { com.droiddeck.launcher.stores.StoreLaunch.adopt(folder, it) }
+            val remote = remoteFolder(context, folder)
+            val sidecar = if (remote) null else StoreGameSidecar.read(folder)?.let { com.droiddeck.launcher.stores.StoreLaunch.adopt(folder, it) }
             if (sidecar?.store == Store.ROCKSTAR && sidecar.launcher != com.droiddeck.launcher.stores.StoreLaunch.LAUNCHER) return
             sidecar?.takeIf { it.id.isNotEmpty() }?.let { SessionPrefs.followStoreGame(context, "${it.store.id}:${it.id}", folder.path) { old -> !File(old).exists() } }
             if (sidecar?.isMac == true) { macGame(context, folder, sidecar)?.takeUnless { filesChanging(folder, sidecar) }?.let(out::add); return }
-            val ranking = rank(folder, reuse)
-            val candidates = ranking.exes
             val picked = SessionPrefs.addedGameExe(context, folder.path)
             val chosen = picked.takeIf { it.isNotEmpty() }?.let { File(it) }?.takeIf { it.isFile }
                 ?: single?.takeIf { it.picked }?.let { File(it.exe) }?.takeIf { it.isFile }
+            val ranking = if (remote) {
+                GameExePicker.Ranking(listOf(chosen ?: return), listOf(Int.MAX_VALUE), uncertain = false)
+            } else rank(folder, reuse)
+            val candidates = ranking.exes
             val found = chosen ?: sidecar?.exeFile(folder)?.takeIf { it.isFile } ?: candidates.firstOrNull() ?: return
             val storeLauncher = sidecar?.takeIf { chosen == null || canonical(chosen) == canonical(it.exeFile(folder)) || com.droiddeck.launcher.stores.StoreLaunch.runsPicked(folder, it, chosen) }
                 ?.launcherFile(folder)?.takeIf { it.isFile && com.droiddeck.launcher.stores.StoreLaunch.refreshLauncher(context, folder, sidecar) }
             val launch = storeLauncher ?: found
             val foundGuest = guestPath(context, launch)
             if (foundGuest == null) { Log.w(TAG, "${folder.name}: the session cannot see ${launch.path}"); return }
-            val autoName = sidecar?.title ?: identifiedName(folder, found) ?: folder.name
+            val autoName = if (remote) RemoteLibraries(context).gameName(folder)
+                else sidecar?.title ?: identifiedName(folder, found) ?: folder.name
             val crc = CRC32().apply { update(("\"${foundGuest.replaceFirst(Regex("^$LIBRARY/"), "$LEGACY_LIBRARY/")}\"" + autoName).toByteArray()) }.value
             val appId = SessionPrefs.addedGameAppId(context, folder.path, crc or 0x80000000L)
             if (sidecar?.store == Store.ROCKSTAR) com.droiddeck.launcher.stores.rockstar.RockstarLaunch.applyDefaults(context, sidecar.id, appId)
@@ -726,7 +746,9 @@ object AddedGames {
             }
             val steamProgram = candidates.firstOrNull()?.let { canonical(it) == canonical(exe) } ?: true ||
                 SessionPrefs.addedGameAdopted(context, folder.path, "Exe")?.let { canonical(File(it)) == canonical(exe) } == true
-            val steamId = config?.takeIf { steamProgram }?.let { steamRoute(it, appId) }
+            val steamId = config?.takeIf { steamProgram }?.let { steamRoute(it, appId) }?.takeIf { routed ->
+                !remote || RemoteLibraries(context).steam(folder)?.appId?.let { it == routed } != false
+            }
             if (sidecar != null && filesChanging(folder, sidecar)) return
             out.add(Game(folder, name, exe, guestExe, guestDir, appId,
                 steamId?.toLong() ?: ((appId shl 32) or 0x02000000L), candidates, steamId,
@@ -857,6 +879,11 @@ object AddedGames {
             if (g.linux) json.append(",\"linux\":true")
             if (g.mac) json.append(",\"mac\":true")
             if (!g.steamProgram) json.append(",\"route\":false")
+            if (remoteFolder(context, g.folder)) {
+                val steam = RemoteLibraries(context).steam(g.folder)
+                steam?.appId?.let { json.append(",\"remoteSteamId\":").append(it) }
+                steam?.installed?.let { json.append(",\"remoteManifest\":").append(it) }
+            }
             val art = AddedGameArt.resolve(context, g)
             val pieces = listOf("p" to art.portrait, "header" to art.header, "hero" to art.hero, "logo" to art.logo, "icon" to art.icon)
                 .mapNotNull { (k, f) -> f?.let { file -> artGuestPath(context, file)?.let { k to it } } }

@@ -77,6 +77,7 @@ internal fun pickVolumes(internal: File, internalLabel: String, roots: List<Stor
 @Composable
 internal fun ExePickerDialog(
     title: String, kind: PickKind = PickKind.EXE, start: File? = null,
+    onRemoteAdded: ((File) -> Unit)? = null,
     onAddAll: ((File, Boolean) -> Unit)? = null, onPick: (File) -> Unit, onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -84,6 +85,7 @@ internal fun ExePickerDialog(
     var opened by rememberSaveable { mutableStateOf(false) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val data = result.data.takeIf { result.resultCode == Activity.RESULT_OK }
+        data?.getStringExtra(FilePickerActivity.EXTRA_REMOTE_GAME)?.let { onRemoteAdded?.invoke(File(it)) }
         InAppFilePicker.pickedFile(data)?.let(onPick)
         data?.getStringExtra(FilePickerActivity.EXTRA_SELECTED_FOLDER)?.let { onAddAll?.invoke(File(it), data.getBooleanExtra(FilePickerActivity.EXTRA_SHOW_HIDDEN, false)) }
         onDismiss()
@@ -91,7 +93,12 @@ internal fun ExePickerDialog(
     LaunchedEffect(Unit) {
         if (opened) return@LaunchedEffect
         opened = true
-        picker.launch(InAppFilePicker.buildIntent(context, kind.extensions.toList(), title, start?.path).putExtra(FilePickerActivity.EXTRA_ALL_LABEL, all).putExtra(FilePickerActivity.EXTRA_FOR_GAMES, true))
+        picker.launch(
+            InAppFilePicker.buildIntent(context, kind.extensions.toList(), title, start?.path)
+                .putExtra(FilePickerActivity.EXTRA_ALL_LABEL, all)
+                .putExtra(FilePickerActivity.EXTRA_FOR_GAMES, true)
+                .putExtra(FilePickerActivity.EXTRA_ALLOW_REMOTE, onRemoteAdded != null)
+        )
     }
 }
 

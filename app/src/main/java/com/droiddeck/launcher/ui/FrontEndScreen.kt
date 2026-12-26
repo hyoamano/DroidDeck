@@ -93,6 +93,7 @@ import com.droiddeck.launcher.gpu.FrameGen
 import com.droiddeck.launcher.gpu.Lossless
 import com.droiddeck.launcher.input.SecondScreenDisplay
 import com.droiddeck.launcher.core.DownloadSource
+import com.droiddeck.launcher.session.RemoteCacheSetting
 import com.droiddeck.launcher.core.PhantomProcessLimit
 import com.droiddeck.launcher.core.PhantomProcessStatus
 import com.droiddeck.launcher.session.FullscreenMode
@@ -127,6 +128,7 @@ class FrontEndState(
     val bridgeFellBackMemory: Boolean = false,
     val clearCachedApps: Boolean = false,
     val adbPaired: Boolean = false,
+    val remoteCacheMiB: Int = RemoteCacheSetting.DEFAULT_MIB,
     val backgroundAppLimit: Int = -1,
     val tpUbwcMode: String? = null,
     val tpUbwcRestartRequired: Boolean = false,
@@ -284,6 +286,7 @@ class FrontEndActions(
     val onClearCachedApps: (Boolean) -> Unit = {},
     val onTpUbwcMode: (String) -> Unit = {},
     val onRestartApp: () -> Unit = {},
+    val onRemoteCacheMiB: (Int) -> Unit = {},
     val onBackgroundAppLimit: (Int) -> Unit = {},
     val onShareLogs: () -> Unit = {},
     val onShareSessionLog: (File) -> Unit = {},

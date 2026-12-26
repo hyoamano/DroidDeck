@@ -1,5 +1,6 @@
 package com.droiddeck.launcher.session
 
+import com.droiddeck.launcher.remote.RemoteFileServer
 import com.droiddeck.launcher.core.AddonPack
 import com.droiddeck.launcher.frontend.SteamInputOverride
 import com.droiddeck.launcher.gpu.LinuxVulkanDriver
@@ -212,8 +213,11 @@ class SessionService : Service() {
     // What this session's agent observer is told when a game comes to the front (null in a thawed session)
     private var gameFocusListener: ((Long) -> Unit)? = null
 
+    private var remoteFiles: RemoteFileServer? = null
+
     override fun onCreate() {
         super.onCreate()
+        remoteFiles = RemoteFileServer(this, SessionPrefs.remoteCacheMiB(this)).also { it.start() }
         screenOn = readScreenOn()
         registerReceiver(screenReceiver, IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -899,6 +903,7 @@ class SessionService : Service() {
                 SessionEvents.step("added-games-listing") { com.droiddeck.launcher.frontend.AddedGames.writeListing(this, added) }
             }
             guest.add("DD_ADDED_GAMES=" + listing.path)
+            if (steamHere && SteamImportPrompt.gameRequested()) guest.add("DD_STEAM_GAME_LAUNCH=1")
             if (steamHere) runCatching {
                 guest.addAll(com.droiddeck.launcher.frontend.AndroidSteamApps.sessionEnvironment(this, sessionDir))
             }.onFailure { Log.w(TAG, "Android Steam shortcuts", it) }
@@ -3440,6 +3445,7 @@ class SessionService : Service() {
 
     override fun onDestroy() {
         stopSession(0)
+        remoteFiles?.close()
         GameThreadHints.stop()
         runCatching { com.droiddeck.launcher.power.PowerManager.onSessionStop(this) }
         if (screenReceiverRegistered) {

@@ -88,6 +88,8 @@ import com.droiddeck.launcher.files.InAppFilePicker
 import com.droiddeck.launcher.session.SessionArtifacts
 import com.droiddeck.launcher.session.SessionPhase
 import com.droiddeck.launcher.session.SessionState
+import com.droiddeck.launcher.frontend.RemoteGames
+import com.droiddeck.launcher.session.RemoteCacheSetting
 import com.droiddeck.launcher.session.GameStorage
 import com.droiddeck.launcher.session.SteamLibraries
 import com.droiddeck.launcher.input.SecondScreenDisplay
@@ -752,6 +754,7 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
     private var bridgeFellBackMemory by mutableStateOf(false)
     private var clearCachedApps by mutableStateOf(false)
     private var adbPaired by mutableStateOf(false)
+    private var remoteCacheMiB by mutableStateOf(RemoteCacheSetting.DEFAULT_MIB)
     private var backgroundAppLimit by mutableStateOf(com.droiddeck.launcher.core.BackgroundAppLimit.OFF)
     private var showRoms by mutableStateOf(false)
     private var homeAppSelected by mutableStateOf(false)
@@ -1158,12 +1161,16 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
         }
         val files = game.gameFiles?.takeIf { game.source == com.droiddeck.launcher.stores.Store.XBOX.id }
         val steamClient = Library.fromSteamClient(game)
-        if (files == null && !steamClient) {
+        val remote = RemoteGames.folder(this, game)
+        if (files == null && !steamClient && remote == null) {
             startAndSettle(game, returnHome, onHandled, request, onSettled)
             return
         }
         val app = applicationContext
         Thread({
+            val refreshed = if (remote == null) game else runCatching {
+                RemoteGames(app).prepare(game, remote)
+            }.getOrNull()
             val refused = files != null && com.droiddeck.launcher.stores.xbox.XboxManifest.needsAppModel(files)
             val uncached = steamClient && !com.droiddeck.launcher.session.NoSteamLaunch.enabled(app, game) &&
                 com.droiddeck.launcher.session.OfflineMode.lacksAppInfo(app, game.appId)
@@ -1173,6 +1180,11 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
                         launchCoordinator.releaseHandling(request)
                         onHandled()
                     }
+                    refreshed == null -> {
+                        onHandled()
+                        android.widget.Toast.makeText(this, R.string.remote_refresh_failed, android.widget.Toast.LENGTH_LONG).show()
+                        onSettled()
+                    }
                     refused -> {
                         onHandled()
                         android.widget.Toast.makeText(this, getString(R.string.game_needs_app_model, game.name), android.widget.Toast.LENGTH_LONG).show()
@@ -1180,7 +1192,7 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
                     }
                     else -> {
                         if (uncached) android.widget.Toast.makeText(this, getString(R.string.game_steam_offline_uncached, game.name), android.widget.Toast.LENGTH_LONG).show()
-                        startAndSettle(game, returnHome, onHandled, request, onSettled)
+                        startAndSettle(refreshed, returnHome, onHandled, request, onSettled)
                     }
                 }
             }
@@ -1660,6 +1672,7 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
                         vacDiagnostics = vacDiagnostics, agentCommands = agentCommands,
                         graphicsLogs = graphicsLogs, steamGpuDrawing = steamGpuDrawing, bridgeFellBack = bridgeFellBack, bridgeFellBackMemory = bridgeFellBackMemory,
                         buildWatermark = buildWatermark,
+                        remoteCacheMiB = remoteCacheMiB,
                         clearCachedApps = clearCachedApps, adbPaired = adbPaired, backgroundAppLimit = backgroundAppLimit,
                         tpUbwcMode = drivers.tpUbwcModeForDevice(), tpUbwcRestartRequired = drivers.tpUbwcRestartRequired(), canRestartApp = !appRestartBlocked(),
                         steamGames = steamGames, steamGamesX64 = steamGamesX64, emulators = emulatorList, running = runningLabel,
@@ -1944,6 +1957,10 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
                         onClearCachedApps = { on -> SessionPrefs.setClearCachedApps(this, on); clearCachedApps = on },
                         onTpUbwcMode = { drivers.chooseTpUbwcMode(it) },
                         onRestartApp = { drivers.restartApp() },
+                        onRemoteCacheMiB = { mib ->
+                            SessionPrefs.setRemoteCacheMiB(this, mib)
+                            remoteCacheMiB = mib
+                        },
                         onBackgroundAppLimit = { limit ->
                             SessionPrefs.setBackgroundAppLimit(this, limit); backgroundAppLimit = limit
                             if (limit == com.droiddeck.launcher.core.BackgroundAppLimit.OFF) com.droiddeck.launcher.core.BackgroundAppLimit.restoreAsync(this)
@@ -4039,6 +4056,7 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
         bridgeFellBackMemory = SessionPrefs.bridgeFellBackForMemory(this)
         clearCachedApps = SessionPrefs.clearCachedApps(this)
         adbPaired = WirelessAdbFix.hasSavedPairing(this)
+        remoteCacheMiB = SessionPrefs.remoteCacheMiB(this)
         backgroundAppLimit = SessionPrefs.backgroundAppLimit(this)
         sessionSnapshots = SessionPrefs.sessionSnapshots(this)
         frozenSessions = com.droiddeck.launcher.session.SessionSnapshots.all(this)

@@ -508,6 +508,9 @@ static void present_owner_as_root(uid_t *uid, gid_t *gid) {
 // What the stat() family returns: emulated hard links as real ones, the app's files as root's.
 static void apply_stat_emulation(struct stat *st) {
     if (!st) return;
+#ifndef DDNATV_HOST_TEST
+    if (remote_identity(st) && overlay_enabled()) st->st_mode |= S_IWUSR;
+#endif
     apply_emulated_hardlink(st);
     present_owner_as_root(&st->st_uid, &st->st_gid);
 }

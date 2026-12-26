@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -116,7 +118,10 @@ import kotlinx.coroutines.withContext
 private val WIDE = 640.dp
 
 @Composable
-internal fun ExplorerScreen(state: ExplorerState, modifier: Modifier = Modifier, inTab: Boolean = false, onExit: (() -> Unit)? = null) {
+internal fun ExplorerScreen(
+    state: ExplorerState, modifier: Modifier = Modifier, inTab: Boolean = false,
+    pickAction: (@Composable () -> Unit)? = null, onExit: (() -> Unit)? = null,
+) {
     BackHandler(enabled = state.canGoBack || onExit != null) { if (!state.back()) onExit?.invoke() }
     ReloadOnReturn(state)
     val viewer = state.viewer
@@ -143,7 +148,7 @@ internal fun ExplorerScreen(state: ExplorerState, modifier: Modifier = Modifier,
             }
             SelectionBar(state, state.front)
             ClipBar(state, state.front)
-            PickBar(state)
+            PickBar(state, pickAction)
             ShareStrip { state.dialog = ExplorerDialog.Share(it) }
             TaskStrip { tasksOpen = true }
         }
@@ -318,14 +323,20 @@ private fun FilterRow(state: ExplorerState, tab: PaneTab) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PickBar(state: ExplorerState) {
+private fun PickBar(state: ExplorerState, action: (@Composable () -> Unit)?) {
     val pick = state.pick ?: return
-    if (!pick.folders && pick.all == null) return
+    if (!pick.folders && pick.all == null && action == null) return
     val dir = state.tab.dir
-    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), horizontalArrangement = Arrangement.End) {
+    FlowRow(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        action?.invoke()
         if (pick.folders) PrimaryButton(stringResource(R.string.fm_select_this_folder), enabled = dir != null, compact = true) { dir?.let(pick.onPick) }
-        else PrimaryButton(pick.all.orEmpty(), enabled = dir != null, compact = true) { dir?.let { pick.onAll(it, state.options.showHidden) } }
+        else if (pick.all != null) PrimaryButton(pick.all, enabled = dir != null, compact = true) { dir?.let { pick.onAll(it, state.options.showHidden) } }
     }
 }
 

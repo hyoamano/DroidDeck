@@ -342,6 +342,8 @@ int open(const char *pathname, int flags, ...) {
     char buf[PATH_MAX];
     const char *target = proc_root_host(pathname, buf, sizeof(buf), !(flags & O_NOFOLLOW), !(flags & O_NOFOLLOW));
     if (!target) target = ((flags & O_NOFOLLOW) ? rewrite_real_path : rewrite_real_path_follow)(pathname, buf, sizeof(buf));
+    int remote = remote_open(AT_FDCWD, target, flags);
+    if (remote != -2) return remote;
     if (open_needs_mode(flags)) {
         va_list args;
         va_start(args, flags);
@@ -381,6 +383,8 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
     char buf[PATH_MAX];
     const char *target = proc_root_host(pathname, buf, sizeof(buf), !(flags & O_NOFOLLOW), !(flags & O_NOFOLLOW));
     if (!target) target = (pathname && pathname[0] == '/') ? ((flags & O_NOFOLLOW) ? rewrite_real_path : rewrite_real_path_follow)(pathname, buf, sizeof(buf)) : pathname;
+    int remote = remote_open(dirfd, target, flags);
+    if (remote != -2) return remote;
     if (open_needs_mode(flags)) {
         va_list args;
         va_start(args, flags);
@@ -480,6 +484,11 @@ int openat2(int dirfd, const char *pathname, struct ddnatv_open_how *how, size_t
     }
     char buf[PATH_MAX];
     const char *target = (pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    if (how && usize >= sizeof(*how)) {
+        if (how->resolve && overlay_path(dirfd, target)) { errno = ENOSYS; return -1; }
+        int remote = remote_open(dirfd, target, (int)how->flags);
+        if (remote != -2) return remote;
+    }
     if (orig_openat2) {
         int ret = orig_openat2(dirfd, target, how, usize);
         if (ret >= 0 || errno != ENOSYS) return openat2_or_reopen_memfd(ret, pathname, how);
@@ -557,6 +566,17 @@ FILE *fopen(const char *pathname, const char *mode) {
     }
     char buf[PATH_MAX];
     const char *target = rewrite_real_path_follow(pathname, buf, sizeof(buf));
+    int flags = strchr(mode, '+') ? O_RDWR : mode[0] == 'r' ? O_RDONLY : O_WRONLY;
+    if (mode[0] == 'w') flags |= O_CREAT | O_TRUNC;
+    if (mode[0] == 'a') flags |= O_CREAT | O_APPEND;
+    if (strchr(mode, 'x')) flags |= O_EXCL;
+    int remote = remote_open(AT_FDCWD, target, flags | (strchr(mode, 'e') ? O_CLOEXEC : 0));
+    if (remote == -1) return NULL;
+    if (remote >= 0) {
+        FILE *stream = fdopen(remote, mode);
+        if (!stream) close(remote);
+        return stream;
+    }
     return orig_fopen(target, mode);
 }
 
@@ -566,14 +586,8 @@ FILE *freopen(const char *pathname, const char *mode, FILE *stream) {
     if (!orig_freopen) orig_freopen = (FILE *(*)(const char *, const char *, FILE *))dlsym(RTLD_NEXT, "freopen");
     char buf[PATH_MAX];
     const char *target = rewrite_path_follow(pathname, buf, sizeof(buf));
+    if (overlay_path(AT_FDCWD, target)) { errno = EOPNOTSUPP; return NULL; }
     return orig_freopen(target, mode, stream);
-}
-
-// Hook write
-ssize_t write(int fd, const void *buf, size_t count) {
-    static ssize_t (*orig_write)(int, const void *, size_t) = NULL;
-    if (!orig_write) orig_write = (ssize_t (*)(int, const void *, size_t))dlsym(RTLD_NEXT, "write");
-    return orig_write ? orig_write(fd, buf, count) : -1;
 }
 
 // Hook mkstemp
@@ -584,6 +598,8 @@ int mkstemp(char *template) {
 
     char buf[PATH_MAX];
     const char *target = rewrite_path(template, buf, sizeof(buf));
+    int remote = overlay_temp(template, target, 0, 0, 0);
+    if (remote != -2) return remote;
     if (target == template) {
         return orig_mkstemp ? orig_mkstemp(template) : -1;
     }
@@ -611,6 +627,8 @@ int mkostemp(char *template, int flags) {
 
     char buf[PATH_MAX];
     const char *target = rewrite_path(template, buf, sizeof(buf));
+    int remote = overlay_temp(template, target, 0, flags, 0);
+    if (remote != -2) return remote;
     if (target == template) {
         return orig_mkostemp ? orig_mkostemp(template, flags) : -1;
     }
@@ -638,6 +656,8 @@ int mkstemps(char *template, int suffixlen) {
 
     char buf[PATH_MAX];
     const char *target = rewrite_path(template, buf, sizeof(buf));
+    int remote = overlay_temp(template, target, suffixlen, 0, 0);
+    if (remote != -2) return remote;
     if (target == template) {
         return orig_mkstemps ? orig_mkstemps(template, suffixlen) : -1;
     }
@@ -665,6 +685,8 @@ int mkostemps(char *template, int suffixlen, int flags) {
 
     char buf[PATH_MAX];
     const char *target = rewrite_path(template, buf, sizeof(buf));
+    int remote = overlay_temp(template, target, suffixlen, flags, 0);
+    if (remote != -2) return remote;
     if (target == template) {
         return orig_mkostemps ? orig_mkostemps(template, suffixlen, flags) : -1;
     }
@@ -692,6 +714,8 @@ char *mkdtemp(char *template) {
 
     char buf[PATH_MAX];
     const char *target = rewrite_path(template, buf, sizeof(buf));
+    int remote = overlay_temp(template, target, 0, 0, 1);
+    if (remote != -2) return remote == 0 ? template : NULL;
     if (target == template) {
         return orig_mkdtemp ? orig_mkdtemp(template) : NULL;
     }
@@ -762,6 +786,7 @@ int stat(const char *pathname, struct stat *statbuf) {
         const char *retry = usrmerge_retry_path(target, alt, sizeof(alt));
         if (retry) ret = orig_stat(retry, statbuf);
     }
+    if (ret == 0) overlay_mode(AT_FDCWD, target, (struct stat *)statbuf);
     if (ret == 0) apply_stat_emulation(statbuf);
     return ret;
 }
@@ -794,6 +819,7 @@ int lstat(const char *pathname, struct stat *statbuf) {
             }
         }
     }
+    if (ret == 0) overlay_mode(AT_FDCWD, target, (struct stat *)statbuf);
     if (ret == 0) apply_stat_emulation(statbuf);
     return ret;
 }
@@ -828,6 +854,7 @@ int fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags) {
             }
         }
     }
+    if (ret == 0) overlay_mode(dirfd, target, (struct stat *)statbuf);
     if (ret == 0) apply_stat_emulation(statbuf);
     return ret;
 }
@@ -849,7 +876,9 @@ int __xstat(int ver, const char *pathname, struct stat *statbuf) {
     if (!orig___xstat) orig___xstat = (int (*)(int, const char *, struct stat *))dlsym(RTLD_NEXT, "__xstat");
     if (!orig___xstat) return stat(pathname, statbuf);
     char buf[PATH_MAX];
-    int ret = orig___xstat(ver, rewrite_path_follow(pathname, buf, sizeof(buf)), statbuf);
+    const char *target = rewrite_path_follow(pathname, buf, sizeof(buf));
+    int ret = orig___xstat(ver, target, statbuf);
+    if (ret == 0) overlay_mode(AT_FDCWD, target, (struct stat *)statbuf);
     if (ret == 0) apply_stat_emulation(statbuf);
     return ret;
 }
@@ -859,7 +888,9 @@ int __xstat64(int ver, const char *pathname, struct stat64 *statbuf) {
     if (!orig___xstat64) orig___xstat64 = (int (*)(int, const char *, struct stat64 *))dlsym(RTLD_NEXT, "__xstat64");
     if (!orig___xstat64) return stat(pathname, (struct stat *)statbuf);
     char buf[PATH_MAX];
-    int ret = orig___xstat64(ver, rewrite_path_follow(pathname, buf, sizeof(buf)), statbuf);
+    const char *target = rewrite_path_follow(pathname, buf, sizeof(buf));
+    int ret = orig___xstat64(ver, target, statbuf);
+    if (ret == 0) overlay_mode(AT_FDCWD, target, (struct stat *)statbuf);
     if (ret == 0) apply_stat_emulation((struct stat *)statbuf);
     return ret;
 }
@@ -869,7 +900,9 @@ int __lxstat(int ver, const char *pathname, struct stat *statbuf) {
     if (!orig___lxstat) orig___lxstat = (int (*)(int, const char *, struct stat *))dlsym(RTLD_NEXT, "__lxstat");
     if (!orig___lxstat) return lstat(pathname, statbuf);
     char buf[PATH_MAX];
-    int ret = orig___lxstat(ver, rewrite_path(pathname, buf, sizeof(buf)), statbuf);
+    const char *target = rewrite_path(pathname, buf, sizeof(buf));
+    int ret = orig___lxstat(ver, target, statbuf);
+    if (ret == 0) overlay_mode(AT_FDCWD, target, (struct stat *)statbuf);
     if (ret == 0) apply_stat_emulation(statbuf);
     return ret;
 }
@@ -879,7 +912,9 @@ int __lxstat64(int ver, const char *pathname, struct stat64 *statbuf) {
     if (!orig___lxstat64) orig___lxstat64 = (int (*)(int, const char *, struct stat64 *))dlsym(RTLD_NEXT, "__lxstat64");
     if (!orig___lxstat64) return lstat(pathname, (struct stat *)statbuf);
     char buf[PATH_MAX];
-    int ret = orig___lxstat64(ver, rewrite_path(pathname, buf, sizeof(buf)), statbuf);
+    const char *target = rewrite_path(pathname, buf, sizeof(buf));
+    int ret = orig___lxstat64(ver, target, statbuf);
+    if (ret == 0) overlay_mode(AT_FDCWD, target, (struct stat *)statbuf);
     if (ret == 0) apply_stat_emulation((struct stat *)statbuf);
     return ret;
 }
@@ -910,6 +945,7 @@ int __fxstatat(int ver, int dirfd, const char *pathname, struct stat *statbuf, i
     char buf[PATH_MAX];
     const char *target = (pathname && pathname[0] == '/') ? ((flags & AT_SYMLINK_NOFOLLOW) ? rewrite_path : rewrite_path_follow)(pathname, buf, sizeof(buf)) : pathname;
     int ret = orig___fxstatat(ver, dirfd, target, statbuf, flags);
+    if (ret == 0) overlay_mode(dirfd, target, (struct stat *)statbuf);
     if (ret == 0) apply_stat_emulation(statbuf);
     return ret;
 }
@@ -922,6 +958,7 @@ int __fxstatat64(int ver, int dirfd, const char *pathname, struct stat64 *statbu
     char buf[PATH_MAX];
     const char *target = (pathname && pathname[0] == '/') ? ((flags & AT_SYMLINK_NOFOLLOW) ? rewrite_path : rewrite_path_follow)(pathname, buf, sizeof(buf)) : pathname;
     int ret = orig___fxstatat64(ver, dirfd, target, statbuf, flags);
+    if (ret == 0) overlay_mode(dirfd, target, (struct stat *)statbuf);
     if (ret == 0) apply_stat_emulation((struct stat *)statbuf);
     return ret;
 }
@@ -938,6 +975,17 @@ int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct 
     char buf[PATH_MAX];
     const char *target = (pathname && pathname[0] == '/') ? ((flags & AT_SYMLINK_NOFOLLOW) ? rewrite_path : rewrite_path_follow)(pathname, buf, sizeof(buf)) : pathname;
     int ret = orig_statx ? orig_statx(dirfd, target, flags, mask, statxbuf) : -1;
+    if (ret == 0 && statxbuf && S_ISREG(statxbuf->stx_mode) && overlay_enabled() &&
+        overlay_path(dirfd, target)) statxbuf->stx_mode |= S_IWUSR;
+    if (ret == 0 && statxbuf && (statxbuf->stx_mask & STATX_INO)) {
+        struct stat st = { .st_dev = makedev(statxbuf->stx_dev_major, statxbuf->stx_dev_minor), .st_ino = statxbuf->stx_ino };
+        if (remote_identity(&st)) {
+            if (overlay_enabled()) statxbuf->stx_mode |= S_IWUSR;
+            statxbuf->stx_dev_major = major(st.st_dev);
+            statxbuf->stx_dev_minor = minor(st.st_dev);
+            statxbuf->stx_ino = st.st_ino;
+        }
+    }
     if (ret == 0 && statxbuf && hardlinks_maybe_any()) {
         const unsigned int needed = STATX_INO | STATX_NLINK | STATX_MTIME;
         struct statx full;
