@@ -131,7 +131,6 @@ import com.droiddeck.launcher.session.LoadingState
 import com.droiddeck.launcher.hud.DroidDeckHudConfig
 import com.droiddeck.launcher.hud.DroidDeckHudHost
 import com.droiddeck.launcher.session.PerfMode
-import com.droiddeck.launcher.session.SteamGameProcess
 import com.droiddeck.launcher.session.SteamImportPrompt
 import com.droiddeck.launcher.session.SteamRepair
 import com.droiddeck.launcher.session.GameEnvironmentStore
@@ -1752,21 +1751,12 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
                     else -> com.droiddeck.launcher.ui.InputEditorWindow(target, onDismiss = { closeInputEditor() }, onChanged = inputChanged)
                 }
                 LaunchedEffect(Unit) {
-                    val root = LinuxRuntime.rootDir(this@SessionActivity)
-                    var nextProcessCheck = 0L
+                    val poller = SteamImportPrompt.Poller(LinuxRuntime.rootDir(this@SessionActivity))
                     while (true) {
-                        val previousToken = steamImportAsk?.token
                         val ask = if (SessionState.running && SessionState.mode == SessionService.MODE_STEAM &&
                             SessionState.phase == SessionPhase.READY && !SessionState.stopRequested) {
                             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                SteamImportPrompt.read(root)?.takeUnless {
-                                    val now = SystemClock.elapsedRealtime()
-                                    if (it.token == previousToken && now < nextProcessCheck) false
-                                    else {
-                                        nextProcessCheck = now + 30_000L
-                                        SteamGameProcess.running()
-                                    }
-                                }
+                                poller.poll(SystemClock.elapsedRealtime())
                             }
                         } else null
                         steamImportAsk = ask?.takeIf { it.token != steamImportAnswered }

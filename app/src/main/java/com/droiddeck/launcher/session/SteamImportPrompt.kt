@@ -7,6 +7,25 @@ import java.io.File
 object SteamImportPrompt {
     data class Ask(val token: String, val games: List<String>)
 
+    internal class Poller(
+        private val root: File,
+        private val gameRunning: () -> Boolean = { SteamGameProcess.running() },
+    ) {
+        private var checkedToken: String? = null
+        private var nextProcessCheck = 0L
+        private var suppressed = false
+
+        fun poll(now: Long): Ask? {
+            val ask = read(root)
+            if (ask != null && (ask.token != checkedToken || now >= nextProcessCheck)) {
+                suppressed = gameRunning()
+                nextProcessCheck = now + 30_000L
+            }
+            checkedToken = ask?.token
+            return if (suppressed) null else ask
+        }
+    }
+
     private data class Answer(val root: File, val token: String, val received: Boolean)
 
     @Volatile private var finishedGame: String? = null

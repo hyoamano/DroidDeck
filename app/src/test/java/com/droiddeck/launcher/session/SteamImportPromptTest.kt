@@ -19,6 +19,39 @@ class SteamImportPromptTest {
 
     private fun ask(root: File, text: String) = File(root, "root/.cache/droiddeck").apply { mkdirs() }.resolve("steam-import.json").writeText(text)
 
+    @Test fun aSuppressedPromptChecksForRunningGamesOnlyEveryThirtySeconds() {
+        val root = temp.newFolder()
+        ask(root, """{"token":"1","games":["Example"]}""")
+        var checks = 0
+        var running = true
+        val poller = SteamImportPrompt.Poller(root) {
+            checks++
+            running
+        }
+        repeat(40) { assertNull(poller.poll(it * 1_500L)) }
+        assertEquals(2, checks)
+        running = false
+        assertNull(poller.poll(59_999L))
+        assertEquals("1", poller.poll(60_000L)?.token)
+    }
+
+    @Test fun aNewOrReturningPromptChecksImmediately() {
+        val root = temp.newFolder()
+        var running = true
+        val poller = SteamImportPrompt.Poller(root) { running }
+        ask(root, """{"token":"1"}""")
+        assertNull(poller.poll(0L))
+        running = false
+        ask(root, """{"token":"2"}""")
+        assertEquals("2", poller.poll(1_500L)?.token)
+        running = true
+        assertEquals("2", poller.poll(3_000L)?.token)
+        File(root, "root/.cache/droiddeck/steam-import.json").delete()
+        assertNull(poller.poll(4_500L))
+        ask(root, """{"token":"2"}""")
+        assertNull(poller.poll(6_000L))
+    }
+
     @Test fun aRequestFromTheGuestIsRead() {
         val root = temp.newFolder()
         ask(root, """{"token":"7","games":["Absolum","","Hades"]}""")
