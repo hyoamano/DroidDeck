@@ -129,6 +129,7 @@ class SessionService : Service() {
     private val retryResume = Runnable { updateSuspendPolicy() }
     private var freezePending = false
     private var freezeCancelled = false
+    private var steamLaunchCheck: Any? = null
     private var pendingSteamGameId: String? = null
     private var pendingSteamTrainers: String? = null
     private var pendingSteamTrainerGame: String? = null
@@ -2441,6 +2442,7 @@ class SessionService : Service() {
     }
 
     private fun queueSteamGame(gameId: String?, trainers: String? = null, trainerGame: String? = null) {
+        steamLaunchCheck = null
         SessionState.gameLaunchPending = false
         if (!GameLaunchLink.validId(gameId.orEmpty()) || !SessionState.running ||
             SessionState.mode != MODE_STEAM || SessionState.stopRequested) {
@@ -2456,6 +2458,36 @@ class SessionService : Service() {
             if (SessionState.suspended || SessionState.suspending) resumeSession()
             return
         }
+        val files = remoteFiles
+        if (files?.needsLaunchCheck() != true) {
+            acceptSteamGame(accepted, trainers, trainerGame)
+            return
+        }
+        val gen = sessionGen
+        val request = Any()
+        steamLaunchCheck = request
+        SessionState.gameLaunchPending = true
+        Thread({
+            val ready = try {
+                val game = remoteGame(this, accepted.toULongOrNull()?.toLong())
+                game == null || files.awaitReady(game)
+            } catch (e: Exception) {
+                Log.w(TAG, "Remote launch check failed", e)
+                false
+            }
+            mainHandler.post {
+                if (steamLaunchCheck !== request) return@post
+                steamLaunchCheck = null
+                SessionState.gameLaunchPending = false
+                if (gen != sessionGen || !SessionState.running || SessionState.stopRequested ||
+                    SessionState.mode != MODE_STEAM) return@post
+                if (ready) acceptSteamGame(accepted, trainers, trainerGame)
+                else Toast.makeText(this, R.string.remote_service_failed, Toast.LENGTH_LONG).show()
+            }
+        }, "steam-launch-files").start()
+    }
+
+    private fun acceptSteamGame(accepted: String, trainers: String?, trainerGame: String?) {
         if (!pendingSteamPreviousGamePending) {
             pendingSteamPreviousGameId = SessionState.gameId
             pendingPreviousLaunch = coldSteamLaunch
@@ -2481,14 +2513,14 @@ class SessionService : Service() {
         mainHandler.post(flushSteamGame)
     }
 
-    private fun flushQueuedSteamGame(filesReady: Boolean? = null) {
+    private fun flushQueuedSteamGame() {
         val gameId = pendingSteamGameId ?: return
         val gen = pendingSteamGameGeneration
         val exitWatchToken = pendingSteamGameExitWatchToken
         if (exitWatchToken != gameExitWatchToken) return
         if (gen != sessionGen || !SessionState.running || SessionState.stopRequested ||
             SessionState.mode != MODE_STEAM || SessionState.gameId != gameId ||
-            !GameLaunchLink.validId(gameId) || filesReady == false) {
+            !GameLaunchLink.validId(gameId)) {
             val previousGameId = pendingSteamPreviousGameId
             val previousLaunch = pendingPreviousLaunch
             val queuedProfileId = SessionPrefs.screenEffectsProfileId(MODE_STEAM, gameId, null)
@@ -2501,7 +2533,6 @@ class SessionService : Service() {
             cancelQueuedSteamGame()
 
             if (canRestore) {
-                if (filesReady == false) Toast.makeText(this, R.string.remote_service_failed, Toast.LENGTH_LONG).show()
                 coldSteamLaunch = previousLaunch
                 SessionState.gameId = previousGameId
                 val previousProfileId =
@@ -2519,18 +2550,6 @@ class SessionService : Service() {
         }
         if (SessionState.phase != SessionPhase.READY) {
             mainHandler.postDelayed(flushSteamGame, GAME_LAUNCH_RETRY_MS)
-            return
-        }
-
-        val files = remoteFiles
-        if (filesReady == null && files?.needsLaunchCheck() == true) {
-            Thread({
-                val game = remoteGame(this, gameId.toULongOrNull()?.toLong())
-                val ready = game == null || files.awaitReady(game)
-                mainHandler.post {
-                    if (gen == sessionGen && exitWatchToken == gameExitWatchToken) flushQueuedSteamGame(ready)
-                }
-            }, "steam-launch-files").start()
             return
         }
 
@@ -2772,6 +2791,10 @@ class SessionService : Service() {
     }
 
     private fun cancelQueuedSteamGame(clearMailbox: Boolean = true) {
+        if (steamLaunchCheck != null) {
+            steamLaunchCheck = null
+            SessionState.gameLaunchPending = false
+        }
         mainHandler.removeCallbacks(flushSteamGame)
         pendingSteamGameId = null
         pendingSteamTrainers = null

@@ -77,7 +77,7 @@ internal class SessionRemoteFiles(context: Context, private val cacheMiB: Int) :
 
 internal class RemoteFileServer(context: Context, cacheMiB: Int) : Closeable {
     private val app = context.applicationContext
-    private val libraries = RemoteLibraries(app)
+    private val libraries = RemoteLibraries(app) { identities?.requireReadChecks() }
     private val storage = app.getSystemService(StorageManager::class.java)
     private val cache = RemoteMemoryCache(cacheMiB)
     private val opened = AtomicInteger()

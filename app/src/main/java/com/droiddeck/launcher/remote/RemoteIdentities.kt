@@ -7,7 +7,7 @@ import java.nio.ByteOrder
 import java.nio.channels.FileChannel
 
 internal class RemoteIdentities(
-    file: File, private val writable: Boolean = false, private val checkReads: Boolean = false,
+    file: File, private val writable: Boolean = false, private var checkReads: Boolean = false,
 ) : Closeable {
     // Shared with nativeguest/hook/remote.c. Publish the proxy device last.
     private val table = RandomAccessFile(file, "rw").use { backing ->
@@ -28,6 +28,13 @@ internal class RemoteIdentities(
     @Synchronized
     override fun close() {
         closed = true
+    }
+
+    @Synchronized
+    fun requireReadChecks() {
+        if (closed || checkReads) return
+        checkReads = true
+        if (table.getLong(0) != 0L) setActive(true)
     }
 
     @Synchronized

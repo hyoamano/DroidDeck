@@ -18,7 +18,7 @@ import java.util.UUID
 
 internal data class RemoteTarget(val library: String, val path: String, val placeholder: File)
 
-internal class RemoteLibraries(context: Context) {
+internal class RemoteLibraries(context: Context, private val onRecoveryFailure: () -> Unit = {}) {
     private val app = context.applicationContext
     val prefs = app.getSharedPreferences("remote_libraries", Context.MODE_PRIVATE)
     private val connections = RemoteConnections(prefs)
@@ -105,7 +105,7 @@ internal class RemoteLibraries(context: Context) {
         return RemoteOverlay(File(root, base.name), File(mount.canonicalFile, "${base.name}/${folder.name}"))
     }
 
-    var recoveryFailures: Set<String> = emptySet()
+    @Volatile var recoveryFailures: Set<String> = emptySet()
         private set
 
     fun recover() {
@@ -197,8 +197,13 @@ internal class RemoteLibraries(context: Context) {
         check(id !in recoveryFailures)
         val folder = File(mount, "$id/$name")
         requireNotNull(record(folder))
-        return overlay(folder).locked {
-            check(!prefs.contains("refresh.$id"))
+        return overlay(folder).locked(onIncomplete = {
+            synchronized(changes) {
+                recoveryFailures = recoveryFailures + id
+                onRecoveryFailure()
+            }
+        }) {
+            check(id !in recoveryFailures && !prefs.contains("refresh.$id"))
             val game = requireNotNull(record(folder))
             action(path, game.getString("library"), game.getString("root"))
         }

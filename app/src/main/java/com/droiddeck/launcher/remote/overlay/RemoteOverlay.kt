@@ -54,7 +54,10 @@ internal class RemoteOverlay(
         Files.move(from.toPath(), to.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
     }
 
-    fun <T> locked(block: RemoteOverlay.() -> T): T = synchronized(locks[directory.hashCode() and 31]) {
+    fun <T> locked(
+        onIncomplete: () -> Unit = {},
+        block: RemoteOverlay.() -> T,
+    ): T = synchronized(locks[directory.hashCode() and 31]) {
         for (folder in listOf(directory, files, metadata)) {
             safe(folder)
             if (!folder.isDirectory && !folder.mkdirs() && !folder.isDirectory) throw IOException("Overlay unavailable")
@@ -67,17 +70,22 @@ internal class RemoteOverlay(
                     lock.seek(0)
                     lock.writeBytes(limit)
                 }
-                Files.deleteIfExists(File(metadata, "state.tmp").toPath())
-                if (safe(pending).exists()) {
-                    val journal = pending.readLines()
-                    index.load(journal.drop(1))
-                    finish(journal.first(), replay = true)
+                try {
+                    Files.deleteIfExists(File(metadata, "state.tmp").toPath())
+                    if (safe(pending).exists()) {
+                        val journal = pending.readLines()
+                        index.load(journal.drop(1))
+                        finish(journal.first(), replay = true)
+                    }
+                    Files.deleteIfExists(replaced.toPath())
+                    Files.deleteIfExists(link.toPath())
+                    Files.deleteIfExists(data.toPath())
+                    index.load(if (safe(records).exists()) records.readLines().drop(1) else emptyList())
+                    block()
+                } catch (e: Exception) {
+                    if (!Files.notExists(pending.toPath(), NOFOLLOW_LINKS)) onIncomplete()
+                    throw e
                 }
-                Files.deleteIfExists(replaced.toPath())
-                Files.deleteIfExists(link.toPath())
-                Files.deleteIfExists(data.toPath())
-                index.load(if (safe(records).exists()) records.readLines().drop(1) else emptyList())
-                block()
             }
         }
     }

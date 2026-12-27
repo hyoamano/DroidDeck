@@ -9,6 +9,9 @@ import com.droiddeck.launcher.FrontEndActivity
 import com.droiddeck.launcher.R
 import com.droiddeck.launcher.core.SteamIntegration
 import com.droiddeck.launcher.frontend.Library
+import com.droiddeck.launcher.remote.RemoteLibraries
+import com.droiddeck.launcher.remote.RemoteTree
+import com.droiddeck.launcher.remote.SessionRemoteFiles
 import com.droiddeck.launcher.runtime.LinuxRuntime
 import java.io.File
 import java.time.Duration
@@ -75,11 +78,14 @@ class SessionClosingLaunchTest {
         ))
     }
 
-    private fun returnAfterGame(service: SessionService, gameId: String = "42") {
+    private fun returnAfterGame(
+        service: SessionService, gameId: String = "42",
+        token: Int = ReflectionHelpers.getField(service, "gameExitWatchToken"),
+    ) {
         ReflectionHelpers.callInstanceMethod<Void>(service, "returnAfterGame",
             ClassParameter.from(String::class.java, gameId),
             ClassParameter.from(Int::class.java, ReflectionHelpers.getField<Int>(service, "sessionGen")),
-            ClassParameter.from(Int::class.java, ReflectionHelpers.getField<Int>(service, "gameExitWatchToken")),
+            ClassParameter.from(Int::class.java, token),
             ClassParameter.from(Long::class.java, 0L))
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(3))
     }
@@ -121,6 +127,39 @@ class SessionClosingLaunchTest {
         returnAfterGame(service)
         assertFalse(stop.exists())
         assertFalse(SessionState.closing)
+    }
+
+    @Test fun refusedRemoteSwitchKeepsThePreviousLaunchAndItsExitWatcher() {
+        val service = service()
+        val stop = stopFile(service)
+        val requests = listOf("steam-game", "steam-game-started", "trainers-game").map {
+            File(stop.parentFile, it).apply { writeText("42") }
+        }
+        val folder = File(LinuxRuntime.rootDir(service), "${RemoteTree.MOUNT}/broken/Game")
+        val shortcut = SessionPrefs.addedGameAppId(service, folder.path, 0x87654321L)
+        RemoteLibraries(service).prefs.edit().putString("game.broken", "{}").commit()
+        val unavailable = SessionRemoteFiles(service, 0).apply { close() }
+        ReflectionHelpers.setField(service, "remoteFiles", unavailable)
+        val profile = SessionPrefs.screenEffectsProfileId(SessionService.MODE_STEAM, "42", null)
+        SessionPrefs.setActiveScreenEffectsProfile(service, profile)
+        val previousToken = ReflectionHelpers.getField<Int>(service, "gameExitWatchToken")
+        val launch = Intent(SessionService.ACTION_LAUNCH_GAME).putExtra(SessionService.EXTRA_GAME_ID, shortcut.toString())
+        service.onStartCommand(launch, 0, 1)
+        assertEquals("42", SessionState.gameId)
+        assertEquals(profile, SessionPrefs.activeScreenEffectsProfileId(service))
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (ShadowToast.getTextOfLatestToast() == null && System.nanoTime() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (ShadowToast.getTextOfLatestToast() == null) Thread.sleep(5)
+        }
+        assertEquals(service.getString(R.string.remote_service_failed), ShadowToast.getTextOfLatestToast())
+        assertEquals("42", SessionState.gameId)
+        assertFalse(SessionState.gameLaunchPending)
+        assertTrue(requests.all { it.isFile && it.readText() == "42" })
+        assertEquals(profile, SessionPrefs.activeScreenEffectsProfileId(service))
+        SessionPrefs.setActiveScreenEffectsProfile(service, null)
+        returnAfterGame(service, token = previousToken)
+        assertTrue(stop.exists())
     }
 
     @Test fun aMappedWindowKeepsTheSessionOpenWithTheOriginalShortcutProfile() {
