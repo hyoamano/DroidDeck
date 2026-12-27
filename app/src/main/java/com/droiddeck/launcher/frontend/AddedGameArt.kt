@@ -14,6 +14,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.nio.file.Files
 
 object AddedGameArt {
     private const val TAG = "AddedGameArt"
@@ -57,50 +58,63 @@ object AddedGameArt {
 
     internal fun cacheDir(context: Context, game: AddedGames.Game) = File(context.filesDir, "added-art/${game.appId}")
 
-    private fun find(folder: File, names: List<String>): File? {
+    private fun localImage(context: Context, folder: File, file: File): Boolean {
+        if (!file.isFile) return false
+        if (!AddedGames.remoteFolder(context, folder)) return true
+        val files = File(context.filesDir, "remote-overlays/${folder.parentFile!!.name}/files")
+        val local = File(files, file.relativeTo(folder).path)
+        return runCatching { Files.isSameFile(file.toPath(), local.toPath()) }.getOrDefault(false)
+    }
+
+    private fun find(context: Context, folder: File, names: List<String>): File? {
         val dirs = listOf(folder, File(folder, "art"), File(folder, ".art"))
         for (dir in dirs) for (name in names) for (ext in IMAGE) {
             val f = File(dir, "$name.$ext")
-            if (f.isFile) return f
+            if (localImage(context, folder, f)) return f
         }
         return null
     }
 
-    private fun local(game: AddedGames.Game): Art {
+    private fun local(context: Context, game: AddedGames.Game): Art {
         val folder = game.folder
         return Art(
-            portrait = find(folder, PORTRAIT + listOf(folder.name)),
-            header = find(folder, HEADER),
-            hero = find(folder, HERO),
-            logo = find(folder, LOGO),
-            icon = listOf("icon.png", "icon.ico").map { File(folder, it) }.firstOrNull { it.isFile },
+            portrait = find(context, folder, PORTRAIT + listOf(folder.name)),
+            header = find(context, folder, HEADER),
+            hero = find(context, folder, HERO),
+            logo = find(context, folder, LOGO),
+            icon = listOf("icon.png", "icon.ico").map { File(folder, it) }.firstOrNull { localImage(context, folder, it) },
         )
     }
 
     private fun storeArt(context: Context, game: AddedGames.Game): BattleNet.Art? =
         if (game.source != Store.BATTLENET.id) null else game.storeId?.let(BattleNet::title)?.let { BattleNet.art(context, it) }
 
+    private fun automaticDir(cache: File, remoteId: Int?) =
+        if (remoteId == null) cache else File(cache, "remote-$remoteId")
+
     private class CachedArt(context: Context, game: AddedGames.Game) {
         val dir = cacheDir(context, game)
+        private val remoteId = SteamMatch.remoteAppId(context, game.folder)
+        private val automatic = automaticDir(dir, remoteId)
         private val steam by lazy(LazyThreadSafetyMode.NONE) {
-            SteamMatch.remoteAppId(context, game.folder)?.let { id ->
+            remoteId?.let { id ->
                 Library.SteamCacheImages(File(SessionPrefs.activeSteamRoot(context), "appcache/librarycache/$id"))
             }
         }
 
         fun file(slot: Slot): File? =
-            File(dir, SteamGridDb.cacheName(slot)).takeIf { it.isFile } ?: steam?.find(slot)
+            File(automatic, SteamGridDb.cacheName(slot)).takeIf { it.isFile } ?: steam?.find(slot)
 
         fun described(slot: Slot): Pair<File, String>? {
             val file = file(slot) ?: return null
-            if (file.parentFile != dir) return file to STEAM
-            val source = File(dir, "${file.name}.src").takeIf { it.isFile }?.readText()?.trim().orEmpty()
+            if (file.parentFile != automatic) return file to STEAM
+            val source = File(automatic, "${file.name}.src").takeIf { it.isFile }?.readText()?.trim().orEmpty()
             return file to source.ifEmpty { if (slot == Slot.ICON) SGDB else STEAM }
         }
     }
 
     fun resolve(context: Context, game: AddedGames.Game): Art {
-        val own = local(game)
+        val own = local(context, game)
         val cache = CachedArt(context, game)
         val store = storeArt(context, game)
         return Art(
@@ -113,7 +127,7 @@ object AddedGameArt {
     }
 
     fun describe(context: Context, game: AddedGames.Game): List<SlotState> {
-        val own = local(game)
+        val own = local(context, game)
         val cache = CachedArt(context, game)
         val store = storeArt(context, game)
         return Slot.values().map { slot ->
@@ -132,18 +146,19 @@ object AddedGameArt {
 
     private val CHOOSABLE = setOf("png", "jpg", "jpeg", "webp")
 
-    internal fun folderImages(folder: File): List<File> =
+    internal fun folderImages(context: Context, folder: File): List<File> =
         listOf(folder, File(folder, "art"), File(folder, ".art")).flatMap { dir ->
-            dir.listFiles { f -> f.isFile && f.extension.lowercase() in CHOOSABLE }?.sortedBy { it.name.lowercase() }.orEmpty()
+            dir.listFiles { f -> f.extension.lowercase() in CHOOSABLE && localImage(context, folder, f) }?.sortedBy { it.name.lowercase() }.orEmpty()
         }.take(12)
 
     fun choices(context: Context, game: AddedGames.Game, slot: Slot): Choices {
         val out = ArrayList<Option>()
-        folderImages(game.folder).forEach { out.add(Option(FOLDER, it.path, it.path)) }
+        folderImages(context, game.folder).forEach { out.add(Option(FOLDER, it.path, it.path)) }
         val cache = cacheDir(context, game)
-        val steamId = SteamMatch.resolve(context, game.folder.path, game.exe, game.name, legacy = File(cache, "steam-appid")).appId?.toString()
-        if (steamId != null) steamOption(steamId, slot)?.let { out.add(it) }
-        val (found, status) = sgdbChoices(context, File(cache, "sgdb-id"), steamId?.toIntOrNull(), game.name, slot)
+        val match = SteamMatch.resolve(context, game.folder.path, game.exe, game.name, legacy = File(cache, "steam-appid"))
+        val automatic = automaticDir(cache, match.takeIf { it.source == "remote" }?.appId)
+        match.appId?.let { steamOption(it.toString(), slot) }?.let { out.add(it) }
+        val (found, status) = sgdbChoices(context, File(automatic, "sgdb-id"), match.appId, game.name, slot)
         out.addAll(found)
         return Choices(out, status)
     }
@@ -277,7 +292,7 @@ object AddedGameArt {
     internal const val EXTRAS_TRIED = "extras-tried"
 
     internal fun missing(context: Context, game: AddedGames.Game): Set<Slot> {
-        val own = local(game)
+        val own = local(context, game)
         val cache = CachedArt(context, game)
         val store = storeArt(context, game)
         return Slot.values().filterNot { slot ->
@@ -318,9 +333,10 @@ object AddedGameArt {
             val allowed = if (full) Slot.values().toSet() else EXTRAS + again
             var need = start intersect allowed
             if (need.isEmpty() || (need == setOf(Slot.ICON) && sgdbKey.isEmpty())) continue
-            val tried = File(cache, EXTRAS_TRIED)
+            val automatic = automaticDir(cache, SteamMatch.remoteAppId(context, game.folder))
+            val tried = File(automatic, EXTRAS_TRIED)
             if (!full && again.isEmpty() && tried.isFile && tried.lastModified() >= keyChangedAt && System.currentTimeMillis() - tried.lastModified() < RETRY_AFTER_MS) continue
-            cache.mkdirs()
+            automatic.mkdirs()
             if (Slot.LOGO in need && game.source != Library.ADDED && runCatching { sources.storeLogo(game) }.getOrDefault(false)) {
                 changed = true
                 need = need - Slot.LOGO
@@ -333,16 +349,16 @@ object AddedGameArt {
             val steamWant = need intersect STEAM_SLOTS
             if (steamWant.isNotEmpty()) {
                 val id = match.appId?.toString()
-                if (id != null && sources.steam(id, cache, steamWant)) changed = true
+                if (id != null && sources.steam(id, automatic, steamWant)) changed = true
                 need = missing(context, game) intersect allowed
             }
             var asked = true
             if (need.isNotEmpty() && sgdbKey.isNotEmpty()) {
                 if (sgdbDown) asked = false else try {
-                    val gridId = remembered(File(cache, "sgdb-id"), keyChangedAt) {
+                    val gridId = remembered(File(automatic, "sgdb-id"), keyChangedAt) {
                         (if (battleNetTitle != null) sources.sgdbExactGame else sources.sgdbGame)(sgdbKey, match.appId, game.name)?.toString()
                     }?.toIntOrNull()
-                    if (gridId != null && sources.sgdb(sgdbKey, gridId, cache, need)) changed = true
+                    if (gridId != null && sources.sgdb(sgdbKey, gridId, automatic, need)) changed = true
                 } catch (e: Exception) {
                     Log.w(TAG, "${game.name}: SteamGridDB failed (${e.javaClass.simpleName}); not asking again this pass")
                     sgdbDown = true
@@ -390,9 +406,15 @@ object AddedGameArt {
         val fromFiles = recorded?.certainty == SteamMatch.Certainty.FILES || before == GameIdentifier.SPACEWAR
         if (now == before || (now == null && !fromFiles)) return false
         SteamMatch.put(context, game.folder.path, identity ?: SteamMatch.Match(null, SteamMatch.Certainty.NONE, "", 0))
-        val dropped = Slot.values().filter { File(cache, SteamGridDb.cacheName(it)).delete() }.toSet()
-        Slot.values().forEach { File(cache, SteamGridDb.cacheName(it) + ".src").delete() }
-        listOf("sgdb-id", "steam-appid", EXTRAS_TRIED).forEach { File(cache, it).delete() }
+        val dropped = mutableSetOf<Slot>()
+        val dirs = if (AddedGames.remoteFolder(context, game.folder)) listOf(cache, automaticDir(cache, before)) else listOf(cache)
+        for (dir in dirs) {
+            for (slot in Slot.entries) {
+                if (File(dir, SteamGridDb.cacheName(slot)).delete()) dropped += slot
+                File(dir, SteamGridDb.cacheName(slot) + ".src").delete()
+            }
+            listOf("sgdb-id", "steam-appid", EXTRAS_TRIED).forEach { File(dir, it).delete() }
+        }
         keepRefetch(cache, refetch(cache) + dropped)
         Log.i(TAG, "${game.name}: its files no longer name Steam app $before; its art is fetched again")
         return dropped.isNotEmpty()

@@ -20,6 +20,7 @@ import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.nio.file.attribute.PosixFilePermission
 
 internal class RemoteOverlay(
     private val directory: File,
@@ -33,6 +34,7 @@ internal class RemoteOverlay(
     private val pending = File(metadata, "pending")
     private val data = File(metadata, "copy")
     private val link = File(metadata, "link")
+    private val replaced = File(metadata, "replaced")
 
     companion object {
         private val locks = Array(32) { Any() }
@@ -65,6 +67,7 @@ internal class RemoteOverlay(
                 }
                 Files.deleteIfExists(File(metadata, "state.tmp").toPath())
                 if (safe(pending).exists()) finish(pending.bufferedReader().use { it.readLine() })
+                Files.deleteIfExists(replaced.toPath())
                 Files.deleteIfExists(link.toPath())
                 Files.deleteIfExists(data.toPath())
                 index.load(if (safe(records).exists()) records.readLines().drop(1) else emptyList())
@@ -87,6 +90,12 @@ internal class RemoteOverlay(
         val command = "$operation\t$path\t$source"
         writeState(pending, command)
         finish(command)
+    }
+
+    private fun File.setMode(mode: Int) {
+        require(mode in 0..0x1ff)
+        val permissions = PosixFilePermission.entries.filter { mode and (0x100 shr it.ordinal) != 0 }.toSet()
+        Files.setPosixFilePermissions(toPath(), permissions)
     }
 
     private fun finish(command: String) {
@@ -113,8 +122,14 @@ internal class RemoteOverlay(
                 Files.deleteIfExists(local(path).toPath())
             }
             "mkdir" -> {
-                Files.createDirectories(local(path).toPath())
+                val privateDir = local(path)
+                Files.createDirectories(privateDir.toPath())
                 Files.createDirectories(destination.toPath())
+                if (source.isNotEmpty()) {
+                    val mode = source.toInt() or 0x1c0
+                    privateDir.setMode(mode)
+                    destination.setMode(mode)
+                }
             }
             else -> throw IOException("Invalid overlay journal")
         }
@@ -160,12 +175,22 @@ internal class RemoteOverlay(
         val file = local(path)
         Files.createDirectories(file.parentFile!!.toPath())
         Files.createLink(link.toPath(), if (source.isEmpty() || copied) data.toPath() else local(source).toPath())
+        // The guest identifies local files by link count until the visible name is replaced.
+        val replacing = index.entries[path]?.kind == Kind.FILE
+        if (replacing) Files.createLink(replaced.toPath(), requireLocal(path).toPath())
         index.entries[path] = Entry(Kind.FILE, shadow(path))
         if (source.isNotEmpty()) index.remove(source)
         publish(if (copied) "copy" else "put", path, source)
+        if (replacing) Files.deleteIfExists(replaced.toPath())
     }
 
-    fun writable(path: String, create: Boolean, exclusive: Boolean, truncate: Boolean, open: (String) -> RemoteFile): File {
+    fun writable(path: String, create: Boolean, exclusive: Boolean, truncate: Boolean, open: (String) -> RemoteFile): File =
+        writable(path, create, exclusive, truncate, open, null) {}
+
+    fun writable(
+        path: String, create: Boolean, exclusive: Boolean, truncate: Boolean, open: (String) -> RemoteFile,
+        createMode: Int?, openCreated: (File) -> Unit,
+    ): File {
         val target = visible(path)
         if (!target.parentFile!!.isDirectory) throw OverlayError(ENOENT)
         val exists = target.exists()
@@ -179,6 +204,10 @@ internal class RemoteOverlay(
         }
         return staged {
             if (exists && !truncate) copy(path, target.length(), open) else Files.createFile(data.toPath())
+            if (!exists && createMode != null) {
+                openCreated(data)
+                data.setMode(createMode)
+            }
             put(path)
             local(path)
         }
@@ -202,12 +231,12 @@ internal class RemoteOverlay(
         }
     }
 
-    fun mkdir(path: String) {
+    fun mkdir(path: String, mode: Int? = null) {
         val target = visible(path)
         if (target.exists()) throw OverlayError(EEXIST)
         if (!target.parentFile!!.isDirectory) throw OverlayError(ENOENT)
         index.entries[path] = Entry(Kind.DIRECTORY, shadow(path))
-        publish("mkdir", path)
+        publish("mkdir", path, mode?.toString().orEmpty())
     }
 
     fun delete(path: String, directory: Boolean) {

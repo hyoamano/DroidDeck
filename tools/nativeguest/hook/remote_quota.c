@@ -46,7 +46,10 @@ static int quota_active(void) {
     return remote_ids && (__atomic_load_n(&remote_ids->active, __ATOMIC_ACQUIRE) & 4);
 }
 
-static __attribute__((noinline)) int quota_begin(int fd, off_t offset, size_t bytes, const struct iovec *iov, int count, int truncate) {
+enum quota_operation { QUOTA_WRITE, QUOTA_TRUNCATE, QUOTA_SEEK };
+
+static __attribute__((noinline)) int quota_begin(int fd, off_t offset, size_t bytes, const struct iovec *iov, int count,
+                                                 enum quota_operation op) {
     char link[64], path[512];
     snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
     ssize_t n = libc_syscall(SYS_readlinkat, AT_FDCWD, link, path, sizeof(path) - 1);
@@ -58,13 +61,11 @@ static __attribute__((noinline)) int quota_begin(int fd, off_t offset, size_t by
     if (!tail || strncmp(tail, "/files/", 7)) return -2;
     if (tail - path + sizeof("/metadata/lock") > sizeof(path)) { errno = ENAMETOOLONG; return -1; }
     strcpy(tail, "/metadata/lock");
-    int lock = libc_syscall(SYS_openat, AT_FDCWD, path, O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0);
-    if (lock < 0) return -1;
-    struct flock range = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+    int lock = overlay_lock(path, op == QUOTA_SEEK ? F_RDLCK : F_WRLCK);
+    if (lock < 0 || op == QUOTA_SEEK) return lock;
     struct stat st;
-    if (libc_syscall(SYS_fcntl, lock, F_OFD_SETLKW, &range) || libc_syscall(SYS_fstat, fd, &st))
-        return quota_finish(lock, -1);
-    if (!truncate) {
+    if (libc_syscall(SYS_fstat, fd, &st)) return quota_finish(lock, -1);
+    if (op == QUOTA_WRITE) {
         if (count < 0 || count > IOV_MAX) { errno = EINVAL; return quota_finish(lock, -1); }
         for (int i = 0; i < count; i++) {
             if (!iov || iov[i].iov_len > SSIZE_MAX - bytes) { errno = EINVAL; return quota_finish(lock, -1); }
@@ -111,11 +112,12 @@ static __attribute__((noinline)) int quota_begin(int fd, off_t offset, size_t by
         return quota_finish(lock, original arguments); \
     }
 
-GUARDED_IO(write, ssize_t, (int fd, const void *buf, size_t n), (fd, buf, n), -1, n, NULL, 0, 0)
-GUARDED_IO(pwrite, ssize_t, (int fd, const void *buf, size_t n, off_t pos), (fd, buf, n, pos), pos, n, NULL, 0, 0)
-GUARDED_IO(writev, ssize_t, (int fd, const struct iovec *v, int n), (fd, v, n), -1, 0, v, n, 0)
-GUARDED_IO(pwritev, ssize_t, (int fd, const struct iovec *v, int n, off_t pos), (fd, v, n, pos), pos, 0, v, n, 0)
-GUARDED_IO(ftruncate, int, (int fd, off_t size), (fd, size), 0, size, NULL, 0, 1)
+GUARDED_IO(write, ssize_t, (int fd, const void *buf, size_t n), (fd, buf, n), -1, n, NULL, 0, QUOTA_WRITE)
+GUARDED_IO(pwrite, ssize_t, (int fd, const void *buf, size_t n, off_t pos), (fd, buf, n, pos), pos, n, NULL, 0, QUOTA_WRITE)
+GUARDED_IO(writev, ssize_t, (int fd, const struct iovec *v, int n), (fd, v, n), -1, 0, v, n, QUOTA_WRITE)
+GUARDED_IO(pwritev, ssize_t, (int fd, const struct iovec *v, int n, off_t pos), (fd, v, n, pos), pos, 0, v, n, QUOTA_WRITE)
+GUARDED_IO(ftruncate, int, (int fd, off_t size), (fd, size), 0, size, NULL, 0, QUOTA_TRUNCATE)
+GUARDED_IO(lseek, off_t, (int fd, off_t pos, int whence), (fd, pos, whence), 0, 0, NULL, 0, QUOTA_SEEK)
 #undef GUARDED_IO
 
 #ifdef __LP64__
@@ -123,6 +125,7 @@ __asm__(
     ".globl pwrite64\n.set pwrite64, pwrite\n"
     ".globl pwritev64\n.set pwritev64, pwritev\n"
     ".globl ftruncate64\n.set ftruncate64, ftruncate\n"
+    ".globl lseek64\n.set lseek64, lseek\n"
 );
 #endif
 #endif

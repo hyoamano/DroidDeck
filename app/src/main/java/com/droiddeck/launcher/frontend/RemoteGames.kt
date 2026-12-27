@@ -24,15 +24,23 @@ internal class RemoteGames(context: Context) {
         Info(steam.manual, steam.detected, build)
     }
 
-    fun update(folder: File, manual: String?, checkActive: () -> Unit): Info? {
+    private fun publish(folder: File, manual: String?, checkActive: () -> Unit): Pair<List<AddedGames.Game>, Boolean> {
+        val before = catalog.steam(folder)?.appId
         if (manual == null) catalog.refresh(folder, checkActive) else catalog.setAppId(folder, manual)
-        AddedGamesPublisher.republish(app)
+        val changed = before != catalog.steam(folder)?.appId
+        if (changed) AddedGames.single(app, folder.path)?.let { AddedGameArt.forgetOtherAppsArt(app, it) }
+        return AddedGamesPublisher.republish(app) to changed
+    }
+
+    fun update(folder: File, manual: String?, checkActive: () -> Unit): Info? {
+        publish(folder, manual, checkActive)
         return info(folder)
     }
 
-    fun prepare(game: Library.SteamGame, folder: File): Library.SteamGame {
-        catalog.refresh(folder)
-        val entry = AddedGamesPublisher.republish(app).single { it.folder == folder }
-        return if (entry.gameId == game.gameId) game else Library.addedGame(app, entry)
+    fun prepare(game: Library.SteamGame, folder: File, onAppIdChanged: () -> Unit): Library.SteamGame {
+        val (games, changed) = publish(folder, null) {}
+        val entry = games.single { it.folder == folder }
+        if (changed) onAppIdChanged()
+        return if (!changed && entry.gameId == game.gameId) game else Library.addedGame(app, entry)
     }
 }

@@ -37,21 +37,28 @@ internal class OverlayRequests(
         var descriptor: FileDescriptor? = null
         val status = try {
             val operation = input.readUnsignedByte().toChar()
-            val flags = input.readUnsignedByte()
+            val header = input.readUnsignedByte()
+            val flags = header and 0x7f
             val request = path(input)
             val destination = if (operation == 'R') path(input) else null
+            val permissions = if (header and 0x80 != 0) {
+                require(operation == 'M' || operation == 'W' && flags and 4 != 0)
+                input.readUnsignedShort().also { require(it <= 0x1ff) }
+            } else null
             libraries.modify(request) { name, library, root ->
                 val source = { relative: String -> open(library, if (root.isEmpty()) relative else "$root/$relative") }
                 when (operation) {
                     'W' -> {
                         require(flags and 3 != 3 && flags < 64)
-                        val file = writable(name, flags and 4 != 0, flags and 8 != 0, flags and 16 != 0, source)
                         val mode = (flags and 3) or OsConstants.O_CLOEXEC or OsConstants.O_NOFOLLOW or
                             (if (flags and 32 != 0) OsConstants.O_APPEND else 0)
-                        descriptor = Os.open(file.path, mode, 0)
+                        val file = writable(name, flags and 4 != 0, flags and 8 != 0, flags and 16 != 0, source, permissions) {
+                            descriptor = Os.open(it.path, mode, 0)
+                        }
+                        if (descriptor == null) descriptor = Os.open(file.path, mode, 0)
                         issued()
                     }
-                    'M' -> mkdir(name)
+                    'M' -> mkdir(name, permissions)
                     'D' -> delete(name, flags == 1)
                     'R' -> {
                         val prefix = request.dropLast(name.length)

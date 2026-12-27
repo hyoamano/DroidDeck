@@ -15,8 +15,12 @@ internal class RemoteIndex(val files: Map<String, Long>, private val links: Map<
             val path = file.relativeTo(folder).invariantSeparatorsPath
             val size = files[path] ?: return false
             val local = links[path]
-            if (local != null && !Files.isSameFile(local.toPath(), file.toPath())) return false
             if (size < 0 && !file.isDirectory || size >= 0 && (!file.isFile || file.length() != size)) return false
+            if (local != null) {
+                if (size < 0) {
+                    if (Files.getPosixFilePermissions(local.toPath()) != Files.getPosixFilePermissions(file.toPath())) return false
+                } else if (!Files.isSameFile(local.toPath(), file.toPath())) return false
+            }
             count++
         }
         return count == files.size
@@ -29,10 +33,11 @@ internal class RemoteIndex(val files: Map<String, Long>, private val links: Map<
                 checkActive()
                 val target = File(staging, path)
                 val local = links[path]
-                if (local != null) {
-                    Files.createLink(target.toPath(), local.toPath())
-                } else if (size < 0) {
+                if (size < 0) {
                     check(target.mkdir())
+                    if (local != null) Files.setPosixFilePermissions(target.toPath(), Files.getPosixFilePermissions(local.toPath()))
+                } else if (local != null) {
+                    Files.createLink(target.toPath(), local.toPath())
                 } else {
                     check(target.createNewFile())
                     RandomAccessFile(target, "rw").use { it.setLength(size) }

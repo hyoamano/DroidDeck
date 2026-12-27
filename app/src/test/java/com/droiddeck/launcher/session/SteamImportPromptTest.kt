@@ -58,6 +58,58 @@ class SteamImportPromptTest {
         }
     }
 
+    @Test fun aThawRebindsTheGuestAndWithdrawsTheOldQuestion() {
+        val root = temp.newFolder()
+        val previous = SessionState.sessionId
+        try {
+            SessionState.sessionId = "thawed"
+            ask(root, """{"token":"1","session":"first","games":["Example"]}""")
+            SteamImportPrompt.begin(root, "thawed")
+            val folder = File(root, "root/.cache/droiddeck")
+            assertEquals("thawed", File(folder, "steam-import.session").readText())
+            assertEquals(false, File(folder, "steam-import.json").exists())
+            ask(root, """{"token":"2","session":"unrelated","games":["Other"]}""")
+            assertNull(SteamImportPrompt.read(root))
+            ask(root, """{"token":"3","session":"thawed","games":["Example"]}""")
+            assertEquals("3", SteamImportPrompt.read(root)?.token)
+        } finally {
+            SessionState.sessionId = previous
+        }
+    }
+
+    @Test fun aFinishedGameAllowsQuestionsUntilTheNextLaunchOfTheSameGame() {
+        val root = temp.newFolder()
+        val previous = SessionState.gameId
+        try {
+            ask(root, """{"token":"2","games":["Example"]}""")
+            SessionState.gameId = "42"
+            SteamImportPrompt.launching()
+            SteamImportPrompt.finished("43")
+            assertNull(SteamImportPrompt.read(root))
+            SteamImportPrompt.finished("42")
+            assertEquals("2", SteamImportPrompt.read(root)?.token)
+            SteamImportPrompt.launching()
+            assertNull(SteamImportPrompt.read(root))
+        } finally {
+            SessionState.gameId = previous
+            SteamImportPrompt.launching()
+        }
+    }
+
+    @Test fun restoredAnswerIsReadOnceAndNewAnswersInvalidateTheCachedDecision() {
+        val root = temp.newFolder()
+        val file = File(root, "root/.cache/droiddeck/steam-import.answer")
+        ask(root, """{"token":"1","games":["Example"]}""")
+        file.writeText("""{"token":"1","choice":"now"}""")
+        assertNull(SteamImportPrompt.read(root))
+        file.delete()
+        assertNull(SteamImportPrompt.read(root))
+        ask(root, """{"token":"2","games":["Other"]}""")
+        assertEquals("2", SteamImportPrompt.read(root)?.token)
+        SteamImportPrompt.answer(root, "2", false)
+        assertNull(SteamImportPrompt.read(root))
+    }
+
     @Test fun anAnsweredRequestIsIgnoredEvenAfterReopeningTheActivity() {
         val root = temp.newFolder()
         ask(root, """{"token":"2","games":["Example"]}""")

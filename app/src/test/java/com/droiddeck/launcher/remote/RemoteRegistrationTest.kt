@@ -305,7 +305,7 @@ class RemoteRegistrationTest {
         }
     }
 
-    @Test fun shareRootSelectionImportsOnlyTheSelectedGame() {
+    @Test fun automaticRootImportsOnlyTheSelectedGame() {
         val catalog = RemoteLibraries(app)
         val library = RemoteLibrary("test", "nas/deck")
         catalog.prefs.edit().putString("connection.test", "unused").commit()
@@ -322,7 +322,7 @@ class RemoteRegistrationTest {
         val previous = AddedGamesPublisher.now
         AddedGamesPublisher.now = true
         try {
-            val folder = catalog.importFrom(library, "", "$title/re4.exe", {}) { storage }
+            val folder = catalog.importFrom(library, null, "$title/re4.exe", {}) { storage }
             val id = folder.parentFile!!.name
             val game = AddedGames.scan(app).single { it.folder == folder }
             assertEquals(title, game.name)
@@ -336,6 +336,137 @@ class RemoteRegistrationTest {
             }
         } finally {
             AddedGamesPublisher.now = previous
+        }
+    }
+
+    @Test fun explicitShareRootKeepsSiblingAssetsAcrossRefreshAndRecovery() {
+        val catalog = RemoteLibraries(app)
+        val library = RemoteLibrary("test", "nas/deck")
+        catalog.prefs.edit().putString("connection.test", "unused").commit()
+        val storage = object : RemoteStorage {
+            var size = 12L
+            override fun list(path: String) = when (path) {
+                "" -> listOf(RemoteEntry("Bin", true, 0), RemoteEntry("assets.pak", false, size))
+                "Bin" -> listOf(RemoteEntry("Play.exe", false, 10))
+                else -> error(path)
+            }
+            override fun open(path: String): RemoteFile = error("Unexpected content read")
+            override fun close() {}
+        }
+        val previous = AddedGamesPublisher.now
+        AddedGamesPublisher.now = true
+        try {
+            val folder = catalog.importFrom(library, "", "Bin/Play.exe", {}) { storage }
+            val id = folder.parentFile!!.name
+            assertEquals("deck", folder.name)
+            assertEquals("Bin/Play.exe", catalog.resolve("$id/deck/Bin/Play.exe").path)
+            assertEquals(12L, File(folder, "assets.pak").length())
+            val restarted = RemoteLibraries(app)
+            restarted.recover()
+            storage.size = 42L
+            restarted.refreshFrom(folder, storage)
+            assertEquals("deck", restarted.gameName(folder))
+            assertEquals(42L, restarted.resolve("$id/deck/assets.pak").placeholder.length())
+            assertThrows(RemoteLibraries.DuplicateGame::class.java) {
+                restarted.importFrom(library, "", "Bin/Play.exe", {}) { error("Unexpected connection") }
+            }
+        } finally {
+            AddedGamesPublisher.now = previous
+        }
+    }
+
+    @Test fun firstScanCompletesInterruptedRegistrationWithoutChangingUserChoices() {
+        val catalog = RemoteLibraries(app)
+        val folder = File(mount, "uuid/Game").apply { mkdirs() }
+        val exe = File(folder, "Game.exe").apply { createNewFile() }
+        val alternate = File(folder, "Other.exe").apply { createNewFile() }
+        catalog.prefs.edit().putString("game.uuid",
+            """{"library":"test","root":"Game","name":"Game","exe":"Game.exe"}""").commit()
+        assertEquals(exe, AddedGames.scan(app).single { it.folder == folder }.exe)
+        assertEquals(exe.path, SessionPrefs.addedGameExe(app, folder.path))
+        SessionPrefs.setAddedGameExe(app, folder.path, alternate.path)
+        AddedExes.put(app, AddedExes.Entry(folder.path, alternate.path))
+        repeat(2) { RemoteLibraries(app).recover() }
+        assertEquals(alternate.path, AddedExes.list(app).single { it.folder == folder.path }.exe)
+        assertEquals(alternate, AddedGames.single(app, folder.path)!!.exe)
+        SessionPrefs.setAddedGameRemoved(app, folder.path, true)
+        catalog.recover()
+        assertFalse(catalog.hasGames())
+        assertTrue(AddedExes.list(app).none { it.folder == folder.path })
+    }
+
+    @Test fun malformedRemoteRecordDoesNotBlockOtherGames() {
+        val catalog = RemoteLibraries(app)
+        val remote = File(mount, "uuid/Game")
+        val local = File(LinuxRuntime.rootDir(app), "root/Games/Example")
+        for (folder in listOf(remote, local)) {
+            folder.mkdirs()
+            val exe = File(folder, "Play.exe").apply { createNewFile() }
+            AddedExes.put(app, AddedExes.Entry(folder.path, exe.path))
+        }
+        val valid = File(mount, "other/Game").apply { mkdirs() }
+        File(valid, "Game.exe").createNewFile()
+        catalog.prefs.edit().putString("game.uuid", "{").putString("game.other",
+            """{"library":"test","root":"Game","name":"Game","exe":"Game.exe"}""").commit()
+        val games = AddedGames.scan(app)
+        assertTrue(games.any { it.folder == local })
+        assertTrue(games.any { it.folder == valid })
+        assertTrue(games.none { it.folder == remote })
+        catalog.recover()
+    }
+
+    @Test fun retryRepairsInterruptedRegistrationAndRejectsInvalidExecutables() {
+        val catalog = RemoteLibraries(app)
+        val folder = File(mount, "uuid/Game").apply { mkdirs() }
+        val exe = File(folder, "Game.exe")
+        val outside = File(app.filesDir, "outside.exe").apply { writeText("keep") }
+        Files.createSymbolicLink(exe.toPath(), outside.toPath())
+        catalog.prefs.edit().putString("connection.test", "unused").putString("game.uuid",
+            """{"library":"test","root":"Game","name":"Game","exe":"Game.exe"}""").commit()
+        catalog.recover()
+        assertTrue(AddedExes.list(app).none { it.folder == folder.path })
+        Files.delete(exe.toPath())
+        exe.createNewFile()
+        SessionPrefs.setAddedGameExe(app, folder.path, exe.path)
+        assertThrows(RemoteLibraries.DuplicateGame::class.java) {
+            catalog.importFrom(RemoteLibrary("test", "nas/deck"), null, "Game/Game.exe", {}) { error("Unexpected connection") }
+        }
+        assertEquals(exe.path, AddedExes.list(app).single { it.folder == folder.path }.exe)
+        assertEquals("keep", outside.readText())
+    }
+
+    @Test fun refreshRecoversTreeAndRouteTogetherAtEachPublicationStep() {
+        val catalog = RemoteLibraries(app)
+        val folder = File(mount, "uuid/Game").apply { mkdirs() }
+        val backup = File(mount, ".previous-uuid")
+        val exe = File(folder, "Game.exe").apply { writeText("old") }
+        fun save(root: String) = catalog.prefs.edit().putString("game.uuid",
+            """{"library":"test","root":"$root","name":"Game","exe":"Game.exe"}""")
+        save("Game").commit()
+        val local = catalog.modify("uuid/Game/options") { path, _, _ ->
+            writable(path, true, false, false) { error("Unexpected read") }
+        }.apply { writeText("keep") }
+        for (step in 0..3) {
+            assertTrue(catalog.prefs.edit().putBoolean("refresh.uuid", true).commit())
+            if (step >= 1) assertTrue(folder.renameTo(backup))
+            if (step >= 2) {
+                assertTrue(folder.mkdir())
+                exe.writeText("new")
+                Files.createLink(File(folder, "options").toPath(), local.toPath())
+            }
+            if (step == 3) {
+                save("steamapps/common/Game").remove("refresh.uuid").commit()
+            } else {
+                assertThrows(IllegalStateException::class.java) { catalog.resolve("uuid/Game/Game.exe") }
+            }
+            repeat(2) { RemoteLibraries(app).recover() }
+            val resolved = catalog.resolve("uuid/Game/Game.exe")
+            assertEquals(if (step == 3) "steamapps/common/Game/Game.exe" else "Game/Game.exe", resolved.path)
+            assertEquals(if (step == 3) "new" else "old", resolved.placeholder.readText())
+            assertTrue(Files.isSameFile(local.toPath(), File(folder, "options").toPath()))
+            assertFalse(backup.exists())
+            assertFalse(catalog.prefs.contains("refresh.uuid"))
+            assertEquals(listOf("Game"), folder.parentFile!!.list()!!.toList())
         }
     }
 

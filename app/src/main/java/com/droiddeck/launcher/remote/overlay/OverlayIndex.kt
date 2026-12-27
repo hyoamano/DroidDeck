@@ -49,12 +49,13 @@ internal class OverlayIndex {
                 parent = if (parent.isEmpty()) part else "$parent/$part"
                 merged[parent] = -1L
             }
-            merged[path] = if (entry.kind == Kind.DIRECTORY) -1L else {
-                val file = local(name)
-                if (!file.isFile || Files.isSymbolicLink(file.toPath())) throw IOException("Missing overlay file")
-                links[path] = file
-                file.length()
+            val file = local(name)
+            val directory = entry.kind == Kind.DIRECTORY
+            if (Files.isSymbolicLink(file.toPath()) || (if (directory) !file.isDirectory else !file.isFile)) {
+                throw IOException("Missing overlay entry")
             }
+            links[path] = file
+            merged[path] = if (directory) -1L else file.length()
         }
         return RemoteIndex(merged, links)
     }

@@ -98,7 +98,7 @@ internal class RemotePickerState(private val catalog: RemoteLibraries, private v
             browse(folder.library, path, folder.root)
         } else work {
             val result = withContext(Dispatchers.IO) {
-                catalog.importGame(folder.library, folder.root ?: folder.path, path) { ensureActive() }
+                catalog.importGame(folder.library, folder.root, path) { ensureActive() }
             }
             onAdded(result)
         }

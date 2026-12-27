@@ -342,13 +342,16 @@ int open(const char *pathname, int flags, ...) {
     char buf[PATH_MAX];
     const char *target = proc_root_host(pathname, buf, sizeof(buf), !(flags & O_NOFOLLOW), !(flags & O_NOFOLLOW));
     if (!target) target = ((flags & O_NOFOLLOW) ? rewrite_real_path : rewrite_real_path_follow)(pathname, buf, sizeof(buf));
-    int remote = remote_open(AT_FDCWD, target, flags);
-    if (remote != -2) return remote;
+    mode_t mode = 0;
     if (open_needs_mode(flags)) {
         va_list args;
         va_start(args, flags);
-        mode_t mode = va_arg(args, mode_t);
+        mode = va_arg(args, mode_t);
         va_end(args);
+    }
+    int remote = remote_open(AT_FDCWD, target, flags, mode);
+    if (remote != -2) return remote;
+    if (open_needs_mode(flags)) {
         int fd = orig_open(target, flags, mode);
         if (fd < 0 && (flags & O_CREAT) && refused_in_repaired_dir(AT_FDCWD, target)) fd = orig_open(target, flags, mode);
         forget_proc_root_fd(fd);
@@ -383,13 +386,16 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
     char buf[PATH_MAX];
     const char *target = proc_root_host(pathname, buf, sizeof(buf), !(flags & O_NOFOLLOW), !(flags & O_NOFOLLOW));
     if (!target) target = (pathname && pathname[0] == '/') ? ((flags & O_NOFOLLOW) ? rewrite_real_path : rewrite_real_path_follow)(pathname, buf, sizeof(buf)) : pathname;
-    int remote = remote_open(dirfd, target, flags);
-    if (remote != -2) return remote;
+    mode_t mode = 0;
     if (open_needs_mode(flags)) {
         va_list args;
         va_start(args, flags);
-        mode_t mode = va_arg(args, mode_t);
+        mode = va_arg(args, mode_t);
         va_end(args);
+    }
+    int remote = remote_open(dirfd, target, flags, mode);
+    if (remote != -2) return remote;
+    if (open_needs_mode(flags)) {
         int fd = orig_openat(dirfd, target, flags, mode);
         if (fd < 0 && (flags & O_CREAT) && refused_in_repaired_dir(dirfd, target)) fd = orig_openat(dirfd, target, flags, mode);
         forget_proc_root_fd(fd);
@@ -486,7 +492,7 @@ int openat2(int dirfd, const char *pathname, struct ddnatv_open_how *how, size_t
     const char *target = (pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
     if (how && usize >= sizeof(*how)) {
         if (how->resolve && overlay_path(dirfd, target)) { errno = ENOSYS; return -1; }
-        int remote = remote_open(dirfd, target, (int)how->flags);
+        int remote = remote_open(dirfd, target, (int)how->flags, (mode_t)how->mode);
         if (remote != -2) return remote;
     }
     if (orig_openat2) {
@@ -570,7 +576,7 @@ FILE *fopen(const char *pathname, const char *mode) {
     if (mode[0] == 'w') flags |= O_CREAT | O_TRUNC;
     if (mode[0] == 'a') flags |= O_CREAT | O_APPEND;
     if (strchr(mode, 'x')) flags |= O_EXCL;
-    int remote = remote_open(AT_FDCWD, target, flags | (strchr(mode, 'e') ? O_CLOEXEC : 0));
+    int remote = remote_open(AT_FDCWD, target, flags | (strchr(mode, 'e') ? O_CLOEXEC : 0), 0666);
     if (remote == -1) return NULL;
     if (remote >= 0) {
         FILE *stream = fdopen(remote, mode);
@@ -975,7 +981,7 @@ int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct 
     char buf[PATH_MAX];
     const char *target = (pathname && pathname[0] == '/') ? ((flags & AT_SYMLINK_NOFOLLOW) ? rewrite_path : rewrite_path_follow)(pathname, buf, sizeof(buf)) : pathname;
     int ret = orig_statx ? orig_statx(dirfd, target, flags, mask, statxbuf) : -1;
-    if (ret == 0 && statxbuf && S_ISREG(statxbuf->stx_mode) && overlay_enabled() &&
+    if (ret == 0 && statxbuf && statxbuf->stx_nlink == 1 && S_ISREG(statxbuf->stx_mode) && overlay_enabled() &&
         overlay_path(dirfd, target)) statxbuf->stx_mode |= S_IWUSR;
     if (ret == 0 && statxbuf && (statxbuf->stx_mask & STATX_INO)) {
         struct stat st = { .st_dev = makedev(statxbuf->stx_dev_major, statxbuf->stx_dev_minor), .st_ino = statxbuf->stx_ino };

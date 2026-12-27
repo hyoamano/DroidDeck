@@ -6,7 +6,7 @@ import java.io.RandomAccessFile
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
 
-internal class RemoteIdentities(file: File, private val writable: Boolean = false) {
+internal class RemoteIdentities(file: File, private val writable: Boolean = false) : Closeable {
     // Shared with nativeguest/hook/remote.c. Publish the proxy device last.
     private val table = RandomAccessFile(file, "rw").use { backing ->
         backing.setLength(BYTES)
@@ -21,20 +21,29 @@ internal class RemoteIdentities(file: File, private val writable: Boolean = fals
     }
 
     private var issued = false
+    private var closed = false
+
+    @Synchronized
+    override fun close() {
+        closed = true
+    }
 
     @Synchronized
     fun markWritable() {
+        if (closed) return
         issued = true
         if (table.getLong(0) != 0L) setActive(true)
     }
 
     @Synchronized
     fun setActive(active: Boolean) {
+        if (closed) return
         table.putLong(0, if (!active) 0L else if (writable && issued) 7L else if (writable) 3L else 1L)
     }
 
     @Synchronized
     fun register(device: Long, inode: Long, stableDevice: Long, stableInode: Long): Closeable {
+        check(!closed)
         require(device != 0L)
         val key = inode.toInt() and (COUNT - 1)
         var slot = -1
@@ -59,7 +68,7 @@ internal class RemoteIdentities(file: File, private val writable: Boolean = fals
         table.putLong(8, device)
         return Closeable {
             synchronized(this) {
-                if (owners[slot] === owner) {
+                if (!closed && owners[slot] === owner) {
                     table.putLong(pos, 0L)
                     owners[slot] = null
                 }

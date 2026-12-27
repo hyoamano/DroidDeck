@@ -18,8 +18,10 @@ import java.io.Closeable
 import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
@@ -32,46 +34,55 @@ internal class RemoteFileServer(context: Context, cacheMiB: Int) : Closeable {
     private val sessions = mutableMapOf<String, RemoteSession>()
     private val overlay = OverlayRequests(libraries) { library, path -> session(library).open(path) }
     private val readers = List(4) { HandlerThread("remote-read-$it") }
+    private val initialized = CountDownLatch(1)
     @Volatile private var stopped = false
-    @Volatile private var server: LocalServerSocket? = null
+    private var server: LocalServerSocket? = null
+    private var identities: RemoteIdentities? = null
 
-    fun start() {
-        thread(name = "remote-opens") {
-            val ids = runCatching { RemoteIdentities(File(app.filesDir, ".ddremote-ids"), writable = true) }.getOrElse {
-                cache.close()
-                Log.w("RemoteFiles", "Remote identity table unavailable")
-                return@thread
-            }
+    fun awaitReady() = initialized.await(30, TimeUnit.SECONDS) && !stopped
+
+    fun start(): Thread {
+        return thread(name = "remote-opens") {
             val slots = Semaphore(readers.size)
             val openers = Executors.newFixedThreadPool(readers.size) { Thread(it, "remote-open") }
-            val changes = libraries.observeGames(ids::setActive)
+            var changes: Closeable? = null
             try {
-                runCatching { libraries.recover() }.onFailure { Log.w("RemoteFiles", "Overlay recovery failed", it) }
-                ids.setActive(libraries.hasGames())
+                libraries.recover()
+                val (listener, ids) = synchronized(this) {
+                    if (stopped) return@thread
+                    val socket = LocalServerSocket("dd.remote.${Process.myUid()}")
+                    server = socket
+                    val table = RemoteIdentities(File(app.filesDir, ".ddremote-ids"), writable = true)
+                    identities = table
+                    socket to table
+                }
+                synchronized(ids) {
+                    changes = libraries.observeGames(ids::setActive)
+                    ids.setActive(libraries.hasGames())
+                }
                 val handlers = readers.map { reader -> lazy { reader.start(); Handler(reader.looper) } }
                 var next = 0
-                LocalServerSocket("dd.remote.${Process.myUid()}").use { listener ->
-                    server = listener
-                    while (!stopped) {
-                        val client = listener.accept()
-                        slots.acquireUninterruptibly()
-                        val handler = handlers[next]
-                        next = (next + 1) % handlers.size
-                        openers.execute {
-                            try {
-                                client.use { if (!stopped) serve(it, ids, handler) }
-                            } catch (_: Exception) {
-                                if (!stopped) Log.w("RemoteFiles", "Remote file unavailable")
-                            } finally {
-                                slots.release()
-                            }
+                initialized.countDown()
+                while (!stopped) {
+                    val client = listener.accept()
+                    slots.acquireUninterruptibly()
+                    val handler = handlers[next]
+                    next = (next + 1) % handlers.size
+                    openers.execute {
+                        try {
+                            client.use { if (!stopped) serve(it, ids, handler) }
+                        } catch (_: Exception) {
+                            if (!stopped) Log.w("RemoteFiles", "Remote file unavailable")
+                        } finally {
+                            slots.release()
                         }
                     }
                 }
-            } catch (_: Exception) {
-                if (!stopped) Log.w("RemoteFiles", "Remote file service unavailable")
+            } catch (error: Exception) {
+                if (!stopped) Log.w("RemoteFiles", "Remote file service unavailable", error)
             } finally {
-                changes.close()
+                close()
+                changes?.close()
                 openers.shutdown()
                 slots.acquireUninterruptibly(readers.size)
                 readers.filter { it.isAlive }.forEach { it.quitSafely() }
@@ -94,8 +105,7 @@ internal class RemoteFileServer(context: Context, cacheMiB: Int) : Closeable {
         if (length == 0) return overlay.serve(client, input, ids::markWritable)
         require(length in 1..4095)
         val path = ByteArray(length).also { input.readFully(it) }.decodeToString(throwOnInvalidSequence = true)
-        val target = libraries.resolve(path)
-        val stable = Os.lstat(target.placeholder.path)
+        val (target, stable) = libraries.resolve(path) { it to Os.lstat(it.placeholder.path) }
         require(OsConstants.S_ISREG(stable.st_mode))
         // A first write may have replaced this placeholder while the read request was queued.
         if (stable.st_nlink > 1) return overlay.serveLocalRead(client, path)
@@ -138,8 +148,12 @@ internal class RemoteFileServer(context: Context, cacheMiB: Int) : Closeable {
         }
     }
 
+    @Synchronized
     override fun close() {
+        if (stopped) return
         stopped = true
+        initialized.countDown()
+        identities?.close()
         server?.let {
             runCatching { Os.shutdown(it.fileDescriptor, OsConstants.SHUT_RDWR) }
             runCatching { it.close() }

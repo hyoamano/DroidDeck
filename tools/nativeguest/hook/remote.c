@@ -91,7 +91,7 @@ static int remote_response(int sock, int flags, int operation) {
 
 #include "remote_overlay.c"
 
-static int remote_open(int dirfd, const char *path, int flags) {
+static int remote_open(int dirfd, const char *path, int flags, mode_t mode) {
     if (!path || !*path || !g_ddnatv_root_len || (flags & O_PATH)) return -2;
     if (flags & O_DIRECTORY) {
         if ((flags & O_TMPFILE) == O_TMPFILE && overlay_path(dirfd, path)) {
@@ -101,7 +101,7 @@ static int remote_open(int dirfd, const char *path, int flags) {
         return -2;
     }
     if (flags & (O_ACCMODE | O_CREAT | O_TRUNC))
-        return overlay_mutate('W', dirfd, path, -1, NULL, flags);
+        return overlay_mutate('W', dirfd, path, -1, NULL, flags, mode);
     char absolute[PATH_MAX], target[PATH_MAX];
     const char *given = remote_candidate(dirfd, path, absolute);
     if (!given) return -2;
@@ -115,7 +115,7 @@ static int remote_open(int dirfd, const char *path, int flags) {
     if (S_ISDIR(st.st_mode)) return -2;
     if (!remote_ids) { errno = EIO; return -1; }
     if (st.st_nlink > 1 && overlay_enabled())
-        return overlay_read(name, flags, &st);
+        return overlay_read(name, target, flags, &st);
     int sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (sock < 0) return -1;
     int fd = -1;

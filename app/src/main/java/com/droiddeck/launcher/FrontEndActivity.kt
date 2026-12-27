@@ -88,6 +88,7 @@ import com.droiddeck.launcher.files.InAppFilePicker
 import com.droiddeck.launcher.session.SessionArtifacts
 import com.droiddeck.launcher.session.SessionPhase
 import com.droiddeck.launcher.session.SessionState
+import com.droiddeck.launcher.frontend.AddedGames
 import com.droiddeck.launcher.frontend.RemoteGames
 import com.droiddeck.launcher.session.RemoteCacheSetting
 import com.droiddeck.launcher.session.GameStorage
@@ -627,7 +628,8 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
         }, "add-game-exe").start()
     }
     private var addedGamesArt by mutableStateOf(true)
-    @Volatile private var artFetchRunning = false
+    private var artFetchRunning = false
+    private var artFetchQueued = false
     private var sgdbUserKey by mutableStateOf(false)
     private val pickRomsDir = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
         if (r.resultCode == RESULT_OK) InAppFilePicker.pickedPath(r.data)?.let { path ->
@@ -1169,7 +1171,9 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
         val app = applicationContext
         Thread({
             val refreshed = if (remote == null) game else runCatching {
-                RemoteGames(app).prepare(game, remote)
+                RemoteGames(app).prepare(game, remote) {
+                    ui.post { updateAddedGames(listOf(remote.path)) { fetchAddedGameArt(retry = true) } }
+                }
             }.getOrNull()
             val refused = files != null && com.droiddeck.launcher.stores.xbox.XboxManifest.needsAppModel(files)
             val uncached = steamClient && !com.droiddeck.launcher.session.NoSteamLaunch.enabled(app, game) &&
@@ -1806,7 +1810,10 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
                         onAddGameExe = { path -> addGameExe(path) },
                         onAddedGamesChanged = { folders ->
                             val known = steamGames.mapNotNull { it.gameFiles?.path }.toSet()
-                            updateAddedGames(folders, then = { if (folders.any { it !in known }) fetchAddedGameArt() })
+                            updateAddedGames(folders) {
+                                val remote = folders.any { AddedGames.remoteFolder(this, File(it)) }
+                                if (remote || folders.any { it !in known }) fetchAddedGameArt(retry = remote)
+                            }
                         },
                         onSteamGameArtChanged = { appId -> refreshSteamGameArt(appId) },
                         onAddedGameRemoved = { folder, appId, name -> removeAddedGame(folder, appId, name) },
@@ -3783,18 +3790,27 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
         }, "sgdb-key-state").start()
     }
 
-    private fun fetchAddedGameArt() {
-        if (SessionPrefs.addedGamesArt(this) && !artFetchRunning) {
-            artFetchRunning = true
-            Thread({
-                try {
-                    val games = com.droiddeck.launcher.frontend.AddedGames.scan(this)
-                    if (com.droiddeck.launcher.frontend.AddedGameArt.fetchMissing(this, games)) ui.post { refresh() }
-                } finally {
-                    artFetchRunning = false
-                }
-            }, "added-art").start()
+    private fun fetchAddedGameArt(retry: Boolean = false) {
+        if (!SessionPrefs.addedGamesArt(this)) return
+        if (artFetchRunning) {
+            if (retry) artFetchQueued = true
+            return
         }
+        artFetchRunning = true
+        Thread({
+            try {
+                val games = AddedGames.scan(this)
+                if (com.droiddeck.launcher.frontend.AddedGameArt.fetchMissing(this, games)) ui.post { refresh() }
+            } finally {
+                ui.post {
+                    artFetchRunning = false
+                    if (artFetchQueued) {
+                        artFetchQueued = false
+                        fetchAddedGameArt()
+                    }
+                }
+            }
+        }, "added-art").start()
     }
 
     private var pipAutoEnter by mutableStateOf(false)

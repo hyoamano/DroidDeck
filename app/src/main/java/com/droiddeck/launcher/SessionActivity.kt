@@ -1753,11 +1753,20 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
                 }
                 LaunchedEffect(Unit) {
                     val root = LinuxRuntime.rootDir(this@SessionActivity)
+                    var nextProcessCheck = 0L
                     while (true) {
+                        val previousToken = steamImportAsk?.token
                         val ask = if (SessionState.running && SessionState.mode == SessionService.MODE_STEAM &&
                             SessionState.phase == SessionPhase.READY && !SessionState.stopRequested) {
                             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                SteamImportPrompt.read(root)?.takeUnless { SteamGameProcess.running() }
+                                SteamImportPrompt.read(root)?.takeUnless {
+                                    val now = SystemClock.elapsedRealtime()
+                                    if (it.token == previousToken && now < nextProcessCheck) false
+                                    else {
+                                        nextProcessCheck = now + 30_000L
+                                        SteamGameProcess.running()
+                                    }
+                                }
                             }
                         } else null
                         steamImportAsk = ask?.takeIf { it.token != steamImportAnswered }

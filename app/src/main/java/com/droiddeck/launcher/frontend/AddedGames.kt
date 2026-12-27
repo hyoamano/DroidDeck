@@ -3,6 +3,7 @@ package com.droiddeck.launcher.frontend
 import android.content.Context
 import android.util.Log
 import com.droiddeck.launcher.remote.RemoteLibraries
+import com.droiddeck.launcher.remote.RemoteSteam
 import com.droiddeck.launcher.remote.RemoteTree
 import com.droiddeck.launcher.runtime.LinuxRuntime
 import org.json.JSONObject
@@ -13,6 +14,7 @@ import com.droiddeck.launcher.stores.Store
 import com.droiddeck.launcher.stores.StoreGameSidecar
 import com.droiddeck.launcher.stores.StoreInstallRoot
 import java.io.File
+import java.nio.file.Files
 import java.util.zip.CRC32
 
 object AddedGames {
@@ -230,7 +232,12 @@ object AddedGames {
             GameStorage.effective(context)?.let { File(it.path, "steamapps/common") },
         )
         val removed = SessionPrefs.removedAddedGames(context).toSet()
-        val addedEntries = AddedExes.list(context)
+        var addedEntries = AddedExes.list(context)
+        try {
+            if (RemoteLibraries(context).recoverCatalog(addedEntries)) addedEntries = AddedExes.list(context)
+        } catch (e: Exception) {
+            Log.w(TAG, "Remote catalog recovery failed", e)
+        }
         val entries = addedEntries.mapTo(HashSet()) { it.folder }
         val pickedEntries = addedEntries.filter { it.picked }.associateBy { canonical(File(it.folder)) }
         for (dir in folders.distinctBy { it.absolutePath }) {
@@ -247,11 +254,12 @@ object AddedGames {
                 }
             }
         }
+        val steamApps = lazy(LazyThreadSafetyMode.NONE) { steamAppsDirs(context) }
         for (entry in addedEntries) {
             val folder = File(entry.folder)
             if (folder.path in removed || !folder.isDirectory) continue
             if (!remoteFolder(context, folder) && StoreGameSidecar.read(folder)?.isInstalled == false) continue
-            timed(folder) { scanGame(context, folder, out, single = entry, reuse = true) }
+            timed(folder) { scanGame(context, folder, out, single = entry, reuse = true, steamApps = steamApps) }
         }
         for (folder in libraryDepotInstalls(context)) if (folder.path !in removed) scanGame(context, folder, out, reuse = true)
         for (folder in StoreInstallRoot.gameFolders(context)) if (StoreInstallRoot.isFinished(folder)) scanGame(context, folder, out, reuse = true)
@@ -371,11 +379,14 @@ object AddedGames {
     internal fun remoteFolder(context: Context, folder: File): Boolean =
         folder.parentFile?.parentFile == File(LinuxRuntime.rootDir(context), RemoteTree.MOUNT)
 
-    internal fun registerRemote(context: Context, folder: File, exe: File) {
+    internal fun registerRemote(context: Context, folder: File, exe: File): Game {
         require(exe.isFile && guestPath(context, exe) != null)
         SessionPrefs.setAddedGameExe(context, folder.path, exe.path)
         AddedExes.put(context, AddedExes.Entry(folder.path, exe.path))
-        val game = checkNotNull(single(context, folder.path))
+        return checkNotNull(single(context, folder.path))
+    }
+
+    internal fun publishRemote(context: Context, game: Game) {
         AddedGamesPublisher.later(context) { com.droiddeck.launcher.stores.SteamLiveShortcuts.sync(context, listOf(game)) { true } }
     }
 
@@ -693,7 +704,10 @@ object AddedGames {
 
     private val INSTALL_DIR = Regex("\"installdir\"\\s*\"([^\"]*)\"", RegexOption.IGNORE_CASE)
 
-    private fun scanGame(context: Context, folder: File, out: MutableList<Game>, single: AddedExes.Entry? = null, reuse: Boolean = false) {
+    private fun scanGame(
+        context: Context, folder: File, out: MutableList<Game>, single: AddedExes.Entry? = null,
+        reuse: Boolean = false, steamApps: Lazy<List<File>>? = null,
+    ) {
         run {
             val remote = remoteFolder(context, folder)
             val sidecar = if (remote) null else StoreGameSidecar.read(folder)?.let { com.droiddeck.launcher.stores.StoreLaunch.adopt(folder, it) }
@@ -713,7 +727,7 @@ object AddedGames {
             val launch = storeLauncher ?: found
             val foundGuest = guestPath(context, launch)
             if (foundGuest == null) { Log.w(TAG, "${folder.name}: the session cannot see ${launch.path}"); return }
-            val autoName = if (remote) RemoteLibraries(context).gameName(folder)
+            val autoName = if (remote) RemoteLibraries(context).gameName(folder) ?: return
                 else sidecar?.title ?: identifiedName(folder, found) ?: folder.name
             val crc = CRC32().apply { update(("\"${foundGuest.replaceFirst(Regex("^$LIBRARY/"), "$LEGACY_LIBRARY/")}\"" + autoName).toByteArray()) }.value
             val appId = SessionPrefs.addedGameAppId(context, folder.path, crc or 0x80000000L)
@@ -747,7 +761,7 @@ object AddedGames {
             val steamProgram = candidates.firstOrNull()?.let { canonical(it) == canonical(exe) } ?: true ||
                 SessionPrefs.addedGameAdopted(context, folder.path, "Exe")?.let { canonical(File(it)) == canonical(exe) } == true
             val steamId = config?.takeIf { steamProgram }?.let { steamRoute(it, appId) }?.takeIf { routed ->
-                !remote || RemoteLibraries(context).steam(folder)?.appId?.let { it == routed } != false
+                !remote || remoteRoute(context, folder, routed, steamApps)
             }
             if (sidecar != null && filesChanging(folder, sidecar)) return
             out.add(Game(folder, name, exe, guestExe, guestDir, appId,
@@ -799,6 +813,29 @@ object AddedGames {
             ?: File(root, "userdata").list()?.filter { it.isNotEmpty() && it.all(Char::isDigit) && it != "0" }?.singleOrNull()
         return account?.let { File(root, "userdata/$it/config") }
     }
+
+    private fun remoteRoute(context: Context, folder: File, appId: Int, steamApps: Lazy<List<File>>?): Boolean {
+        val expected = RemoteLibraries(context).steam(folder)?.appId
+        if (expected != null && expected != appId) return false
+        val link = seededTarget(context, appId, steamApps) ?: return false
+        return link == folder.path || link == guestPath(context, folder)
+    }
+
+    private fun steamAppsDirs(context: Context) = Library.steamLibraries(context).map { File(it.first, "steamapps") }
+
+    internal fun seededTarget(context: Context, appId: Int, steamApps: Lazy<List<File>>? = null): String? = runCatching {
+        val apps = File(SessionPrefs.activeSteamRoot(context), "steamapps")
+        val dir = Library.seededInstallDir(appId)
+        val link = Files.readSymbolicLink(File(apps, "common/$dir").toPath()).toString()
+        val manifest = File(apps, "appmanifest_$appId.acf")
+        if (!manifest.isFile || !RemoteSteam.matchesInstall(manifest.readText(), appId, dir)) return null
+        for (library in steamApps?.value ?: steamAppsDirs(context)) {
+            if (library == apps) continue
+            val other = File(library, manifest.name)
+            if (other.isFile && !Files.isSameFile(other.toPath(), manifest.toPath())) return null
+        }
+        link
+    }.getOrNull()
 
     private fun steamRoute(config: File, appId: Long): Int? = runCatching {
         JSONObject(File(config, ".droiddeck-routes.json").readText()).optInt(appId.toString()).takeIf { it > 0 }

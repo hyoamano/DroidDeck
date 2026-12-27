@@ -153,6 +153,63 @@ class ImportsTest(unittest.TestCase):
             self.assertEqual(new, link.readlink())
             self.assertIn('"buildid" "123"', manifest.read_text())
 
+    def test_only_the_linked_remote_installation_uses_the_steam_route(self):
+        manifest = self.remote_install()
+        self.snapshot()
+        second = self.root / "Other/Example"
+        shutil.copytree(self.folder, second)
+        game = dict(self.game, appid=self.game["appid"] + 1, folder=str(second), dir=str(second),
+                    exe=str(second / self.exe.name))
+        for order in ([self.game, game], [game, self.game]):
+            self.assertEqual(([game], {str(self.game["appid"]): 42}), imports.route(self.steam, self.acct, order))
+            self.assertEqual(self.folder, (manifest.parent / "common/DroidDeck-42").readlink())
+        self.assertEqual(([game], {}), imports.route(self.steam, self.acct, [game]))
+
+    def test_remote_game_keeps_its_shortcut_when_steam_uses_a_local_install(self):
+        manifest = self.remote_install()
+        self.snapshot()
+        (manifest.parent / "common/Local").mkdir(parents=True)
+        manifest.write_text('"AppState" { "appid" "42" "installdir" "Local" "StateFlags" "4" }')
+        before = manifest.read_text()
+        self.assertEqual(([self.game], {}), imports.route(self.steam, self.acct, [self.game]))
+        self.assertFalse((manifest.parent / "common/DroidDeck-42").is_symlink())
+        self.assertEqual(before, manifest.read_text())
+
+    def test_conflicting_steam_library_prevents_an_ambiguous_remote_route(self):
+        manifest = self.remote_install()
+        self.snapshot()
+        imports.route(self.steam, self.acct, [self.game])
+        other = self.root / "Library"
+        (other / "steamapps").mkdir(parents=True)
+        (other / "steamapps" / manifest.name).write_text('Steam already has this game')
+        (manifest.parent / "libraryfolders.vdf").write_text(f'"path" "{other}"')
+        self.assertEqual(([self.game], {}), imports.route(self.steam, self.acct, [self.game]))
+        (other / "steamapps" / manifest.name).unlink()
+        manifest.write_text('"AppState" { "appid" "7" "installdir" "DroidDeck-42" "StateFlags" "4" }')
+        self.assertEqual(([self.game], {}), imports.route(self.steam, self.acct, [self.game]))
+
+    def test_a_stale_route_cannot_override_the_remote_install_at_launch(self):
+        manifest = self.remote_install()
+        self.snapshot()
+        imports.route(self.steam, self.acct, [self.game])
+        listing = self.root / 'games.json'
+        listing.write_text(json.dumps([self.game]))
+        game_id = str((self.game['appid'] << 32) | 0x02000000)
+        link = manifest.parent / "common/DroidDeck-42"
+        with patch.dict(os.environ, DD_ADDED_GAMES=str(listing)):
+            self.assertEqual('42', shortcuts.launch_id(self.steam, game_id))
+            link.unlink()
+            link.symlink_to(self.root)
+            self.assertEqual(game_id, shortcuts.launch_id(self.steam, game_id))
+            link.unlink()
+            link.symlink_to(self.folder)
+            manifest.write_text('"AppState" { "appid" "7" "installdir" "DroidDeck-42" "UserConfig" { "appid" "42" } }')
+            self.assertEqual(game_id, shortcuts.launch_id(self.steam, game_id))
+            manifest.write_text('"AppState" { "appid" "42" "installdir" "Local" "UserConfig" { "installdir" "DroidDeck-42" } }')
+            self.assertEqual(game_id, shortcuts.launch_id(self.steam, game_id))
+            manifest.write_text('"AppState" { "appid" "42" "installdir" "Local" "StateFlags" "4" }')
+            self.assertEqual(game_id, shortcuts.launch_id(self.steam, game_id))
+
     def test_remote_acf_without_an_executable_is_not_seeded(self):
         manifest = self.remote_install()
         self.snapshot()
@@ -172,7 +229,7 @@ class ImportsTest(unittest.TestCase):
         self.assertEqual(original, manifest.read_text())
         staging.rmdir()
         manifest.write_text('"AppState" { "installdir" "Local" }')
-        imports.route(self.steam, self.acct, [self.game])
+        self.assertEqual(([self.game], {}), imports.route(self.steam, self.acct, [self.game]))
         self.assertEqual('"AppState" { "installdir" "Local" }', manifest.read_text())
 
     def test_remote_refresh_preserves_steam_managed_fields(self):
@@ -575,6 +632,85 @@ class ImportsTest(unittest.TestCase):
         self.run_watch(1)
         self.asked.assert_called_once()
 
+    def test_launch_guard_releases_after_exit_failure_and_timeout(self):
+        log = self.steam / "logs/console_log.txt"
+        log.parent.mkdir(parents=True)
+        def append(line):
+            with log.open("a") as output:
+                output.write(line + "\n")
+        now = 0
+        with patch.object(imports, 'game_running', return_value=False) as running:
+            guard = imports.launch_guard(self.steam, clock=lambda: now)
+            start = "GameAction [AppID 50, ActionID 1] : LaunchApp changed task to "
+            append(start + "CheckShaderDepotManifest")
+            self.assertTrue(guard())
+            append(start + "Completed")
+            self.assertTrue(guard())
+            running.return_value = True
+            self.assertTrue(guard())
+            running.return_value = False
+            self.assertFalse(guard())
+            for failure in ("Failed", "Cancelled", "Canceled"):
+                append(start + "CheckShaderDepotManifest")
+                self.assertTrue(guard())
+                append(start + failure)
+                self.assertFalse(guard())
+            append(start + "CheckShaderDepotManifest")
+            self.assertTrue(guard())
+            append("Game process removed: AppID 50 x")
+            self.assertFalse(guard())
+            with patch.dict(os.environ, DD_STEAM_GAME_LAUNCH="1"):
+                direct = imports.launch_guard(self.steam, clock=lambda: now)
+                self.assertTrue(direct())
+                now += 1800
+                self.assertFalse(direct())
+
+    def test_launch_log_change_withdraws_without_an_extra_process_scan(self):
+        log = self.steam / "logs/console_log.txt"
+        log.parent.mkdir(parents=True)
+        log.touch()
+        now = 0
+
+        def launch(_):
+            nonlocal now
+            now += 1
+            log.write_text("GameAction [AppID 50, ActionID 1] : LaunchApp changed task to CheckShaderDepotManifest\n")
+
+        with patch.object(imports, 'game_running', return_value=False) as scan:
+            guard = imports.launch_guard(self.steam)
+            self.assertIsNone(imports.ask_restart(['Example'], clock=lambda: now, sleep=launch, blocked=guard, log=log))
+            self.assertEqual(1, now)
+            scan.assert_called_once()
+
+    def test_withdrawal_retries_the_same_batch_without_recording_later(self):
+        self.run_watch(3, answer=None)
+        self.assertEqual(3, self.asked.call_count)
+        for name in (imports.TRIED, imports.LATER):
+            self.assertFalse((self.acct / 'config' / name).exists())
+
+    def test_idle_question_only_scans_on_watcher_intervals(self):
+        now = 0
+        def wait(seconds):
+            nonlocal now
+            now += seconds
+        guard = Mock(return_value=False)
+        self.assertIs(False, imports.ask_restart(['Example'], clock=lambda: now, sleep=wait, blocked=guard))
+        self.assertEqual(600, now)
+        self.assertLessEqual(guard.call_count, 21)
+
+    def test_restored_watcher_uses_current_session_even_with_old_debug_dir(self):
+        ask, answer = imports.prompt_files()
+        ask.parent.mkdir(parents=True)
+        session = ask.with_suffix('.session')
+        session.write_text('thawed')
+        def wait(_):
+            message = json.loads(ask.read_text())
+            self.assertEqual('thawed', message['session'])
+            answer.write_text(json.dumps(dict(token=message['token'], choice='now')))
+        with patch.dict(os.environ, DD_DEBUG_DIR='/logs/frozen'):
+            self.assertTrue(imports.ask_restart(['Example'], sleep=wait, blocked=lambda: False))
+            self.assertIsNone(imports.ask_restart(['Example'], sleep=lambda _: ask.unlink(), blocked=lambda: False))
+
     def test_offline_watcher_removes_a_previous_sessions_request(self):
         folder = self.root / '.cache/droiddeck'
         folder.mkdir(parents=True)
@@ -587,7 +723,7 @@ class ImportsTest(unittest.TestCase):
     def test_question_is_withdrawn_if_a_game_starts_before_the_answer(self):
         with patch.object(imports, 'game_running', return_value=True):
             waits = []
-            self.assertFalse(imports.ask_restart(['Example'], timeout=3, clock=iter(range(20)).__next__, sleep=waits.append))
+            self.assertIsNone(imports.ask_restart(['Example'], timeout=3, clock=iter(range(20)).__next__, sleep=waits.append))
             self.assertEqual([], waits)
 
     def test_a_download_started_while_asking_leaves_the_import_for_the_next_start(self):
@@ -606,14 +742,15 @@ class ImportsTest(unittest.TestCase):
         for choice, expected in (('now', True), ('later', False)):
             with patch.dict(os.environ, HOME=str(home), DD_DEBUG_DIR='/logs/session-7'), \
                  patch.object(imports, 'game_running', return_value=False):
-                self.assertEqual(expected, imports.ask_restart(['Example'], clock=iter(range(100)).__next__, sleep=sleep))
+                self.assertIs(expected, imports.ask_restart(['Example'], clock=iter(range(100)).__next__, sleep=sleep))
             self.assertFalse((folder / 'steam-import.json').exists())
             self.assertFalse((folder / 'steam-import.answer').exists())
         self.assertEqual([['Example'], ['Example']], replies)
 
     def test_no_answer_means_later(self):
         with patch.dict(os.environ, HOME=str(self.root / 'home')):
-            self.assertFalse(imports.ask_restart(['Example'], timeout=5, clock=iter(range(100)).__next__, sleep=lambda _: None))
+            self.assertIs(False, imports.ask_restart(['Example'], timeout=5, clock=iter(range(100)).__next__,
+                                                     sleep=lambda _: None, blocked=lambda: False))
 
     def test_a_tried_import_that_took_is_forgotten(self):
         imports.save_json(self.acct / 'config' / imports.TRIED, [42])

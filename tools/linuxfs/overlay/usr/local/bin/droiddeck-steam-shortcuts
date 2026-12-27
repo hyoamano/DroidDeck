@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+from pathlib import Path
 import re
 import shlex
 import shutil
@@ -426,6 +427,15 @@ def install_art(acct, games):
         print("droiddeck-steam-shortcuts: %d piece(s) of art placed" % copied)
 
 
+def load_routing():
+    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "droiddeck-steam-games")
+    loader = importlib.machinery.SourceFileLoader("steam_games", helper)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    routing = importlib.util.module_from_spec(spec)
+    loader.exec_module(routing)
+    return routing
+
+
 def launch_id(steam_root, game):
     acct = account_dir(steam_root)
     if not acct or not re.fullmatch(r"[0-9]{11,20}", game) or int(game) & 0xffffffff != 0x02000000:
@@ -436,7 +446,21 @@ def launch_id(steam_root, game):
     except (OSError, ValueError):
         return game
     appid = routes.get(str(int(game) >> 32)) if isinstance(routes, dict) else None
-    return str(appid) if type(appid) is int and 0 < appid < 0x80000000 else game
+    if type(appid) is not int or not 0 < appid < 0x80000000:
+        return game
+    listing = os.environ.get("DD_ADDED_GAMES")
+    if listing:
+        routing = load_routing()
+        games = routing.read_json(listing, [])
+        if not isinstance(games, list):
+            return game
+        entry = next((g for g in games if isinstance(g, dict) and g.get("appid") == int(game) >> 32), None)
+        if entry is None or not routing.steam_program(entry):
+            return game
+        if routing.remote_game(entry):
+            if routing.remote_steam_id(entry) not in (None, appid) or not routing.seeded(Path(steam_root) / "steamapps", entry, appid):
+                return game
+    return str(appid)
 
 
 def main():
@@ -468,12 +492,7 @@ def main():
         except (ValueError, IndexError, struct.error) as e:
             print("droiddeck-steam-shortcuts: could not read the existing file (%s); keeping it unchanged" % e)
             return 1
-    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "droiddeck-steam-games")
-    loader = importlib.machinery.SourceFileLoader("steam_games", helper)
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    routing = importlib.util.module_from_spec(spec)
-    loader.exec_module(routing)
-    games, routes = routing.route(steam_root, acct, games)
+    games, routes = load_routing().route(steam_root, acct, games)
     android_apps = os.environ.get("DD_ANDROID_APPS")
     if android_apps:
         try:

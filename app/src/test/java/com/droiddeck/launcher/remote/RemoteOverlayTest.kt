@@ -6,6 +6,7 @@ import com.droiddeck.launcher.remote.overlay.RemoteOverlay
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.*
@@ -80,6 +81,39 @@ class RemoteOverlayTest {
             assertEquals(0, writable("a", false, false, true, ::source).length())
         }
         assertEquals(0, reads.get())
+    }
+
+    @Test fun creationModesApplyOnlyToNewFilesAndSurviveRefresh() {
+        val existing = remote()
+        fun permissions(file: File) = PosixFilePermissions.toString(Files.getPosixFilePermissions(file.toPath()))
+        val fresh = layer().locked {
+            mkdir("tmp", 0b111_000_000)
+            val imported = writable("a", true, false, false, ::source, 0b111_000_000) { fail() }
+            assertFalse(imported.canExecute())
+            assertEquals("ABCDEF", existing.readText())
+            val executable = writable("tmp/run", true, true, false, ::source, 0b111_101_000) { }
+            assertEquals("rwxr-x---", permissions(executable))
+            writable("tmp/run", true, false, true, ::source, 0b110_000_000) { fail() }
+            assertEquals("rwxr-x---", permissions(executable))
+            val readOnly = writable("tmp/config", true, true, false, ::source, 0b100_000_000) { it.writeText("value") }
+            assertEquals("r--------", permissions(readOnly))
+            assertEquals("value", readOnly.readText())
+            merge(RemoteIndex(mapOf("a" to 6L)))
+        }
+        val rebuilt = fresh.stage(tmp.root) {}
+        assertEquals("rwx------", permissions(File(rebuilt, "tmp")))
+        assertEquals("rwxr-x---", permissions(File(rebuilt, "tmp/run")))
+        assertEquals("r--------", permissions(File(rebuilt, "tmp/config")))
+        assertTrue(fresh.matches(rebuilt))
+    }
+
+    @Test fun interruptedMkdirRestoresModeInBothDirectories() {
+        layer().locked {}
+        File(base, "metadata/pending").writeText("mkdir\ttemp\t448\nDIRECTORY\tfalse\ttemp\n")
+        layer().locked {}
+        val expected = PosixFilePermissions.fromString("rwx------")
+        assertEquals(expected, Files.getPosixFilePermissions(File(base, "files/temp").toPath()))
+        assertEquals(expected, Files.getPosixFilePermissions(File(view, "temp").toPath()))
     }
 
     @Test fun renameReplaceWhiteoutAndRecreate() {

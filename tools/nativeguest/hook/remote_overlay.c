@@ -25,15 +25,20 @@ static const char *remote_candidate(int dirfd, const char *path, char *absolute)
     return strstr(path, REMOTE_MOUNT) || strstr(path, "/steamapps/common/DroidDeck-") ? path : NULL;
 }
 
-static const char *overlay_name(int dirfd, const char *path, char *resolved) {
+static const char *overlay_name(int dirfd, const char *path, char *resolved, int directory) {
     char absolute[PATH_MAX];
     const char *given = remote_candidate(dirfd, path, absolute);
     if (!given) return NULL;
-    const char *last = strrchr(given, '/');
+    const char *end = given + strlen(given);
+    if (directory) while (end > given + 1 && end[-1] == '/') end--;
+    const char *last = memrchr(given, '/', end - given);
+    if (!last) return NULL;
     int found = 0;
     ddnatv_resolve_path(given, last - given, resolved, PATH_MAX, &found);
-    if (!found || strlen(resolved) + strlen(last) >= PATH_MAX) return remote_relative(given) ? "" : NULL;
-    strcat(resolved, last);
+    size_t parent = strlen(resolved);
+    if (!found || parent + (end - last) >= PATH_MAX) return remote_relative(given) ? "" : NULL;
+    memcpy(resolved + parent, last, end - last);
+    resolved[parent + (end - last)] = 0;
     const char *name = remote_relative(resolved);
     if (!name && remote_relative(given)) return "";
     return name;
@@ -42,17 +47,31 @@ static const char *overlay_name(int dirfd, const char *path, char *resolved) {
 static int overlay_path(int dirfd, const char *path) {
     if (remote_relative(path)) return 1;
     char resolved[PATH_MAX];
-    return overlay_name(dirfd, path, resolved) != NULL;
+    return overlay_name(dirfd, path, resolved, 0) != NULL;
 }
 
-static int overlay_mutate(int op, int dirfd, const char *path, int otherfd, const char *other, int flags) {
+static mode_t overlay_umask(void) {
+    // umask(0) would briefly change permissions for other threads.
+    int fd = libc_syscall(SYS_openat, AT_FDCWD, "/proc/thread-self/status", O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return 0077;
+    char text[256];
+    ssize_t n = libc_syscall(SYS_read, fd, text, sizeof(text) - 1);
+    libc_syscall(SYS_close, fd);
+    if (n <= 0) return 0077;
+    text[n] = 0;
+    const char *field = strstr(text, "\nUmask:");
+    return field ? (mode_t)strtoul(field + 7, NULL, 8) : 0077;
+}
+
+static int overlay_mutate(int op, int dirfd, const char *path, int otherfd, const char *other, int flags, mode_t permissions) {
     char src[PATH_MAX], dst[PATH_MAX];
-    const char *name = overlay_name(dirfd, path, src);
-    const char *to = other ? overlay_name(otherfd, other, dst) : NULL;
+    const char *name = overlay_name(dirfd, path, src, op == 'M' || (op == 'D' && flags == 1));
+    const char *to = other ? overlay_name(otherfd, other, dst, 0) : NULL;
     if (!name && !to) return -2;
     if (!overlay_enabled()) { errno = EROFS; return -1; }
     if (!name || (other && !to)) { errno = EXDEV; return -1; }
     if (!*name || (to && !*to)) { errno = EACCES; return -1; }
+    if (name[strlen(name) - 1] == '/' || (to && to[strlen(to) - 1] == '/')) { errno = ENOTDIR; return -1; }
     int mode = flags;
     if (op == 'W') {
         mode = (flags & O_ACCMODE) | (flags & O_CREAT ? 4 : 0) | (flags & O_EXCL ? 8 : 0)
@@ -61,13 +80,20 @@ static int overlay_mutate(int op, int dirfd, const char *path, int otherfd, cons
         errno = EOPNOTSUPP;
         return -1;
     }
+    int create = op == 'M' || (op == 'W' && (flags & O_CREAT));
+    uint16_t bits = 0;
+    if (create) {
+        mode |= 0x80;
+        bits = htons(permissions & 0777 & ~overlay_umask());
+    }
     int sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (sock < 0) return -1;
     // Zero length distinguishes mutations from the original read-only request.
     unsigned char header[] = { 0, 0, op, mode };
     int result = -1, error = EIO;
     if (!remote_connect(sock) && send(sock, header, sizeof(header), MSG_NOSIGNAL) == sizeof(header)
-        && !remote_send_name(sock, name) && (!to || !remote_send_name(sock, to))) {
+        && !remote_send_name(sock, name) && (!to || !remote_send_name(sock, to))
+        && (!create || send(sock, &bits, sizeof(bits), MSG_NOSIGNAL) == sizeof(bits))) {
         errno = EIO;
         result = remote_response(sock, flags, op);
         error = errno;
@@ -78,20 +104,22 @@ static int overlay_mutate(int op, int dirfd, const char *path, int otherfd, cons
 }
 
 static void overlay_mode(int dirfd, const char *target, struct stat *st) {
-    if (st && S_ISREG(st->st_mode) && !(st->st_mode & S_IWUSR) && overlay_enabled() &&
+    if (st && st->st_nlink == 1 && S_ISREG(st->st_mode) && !(st->st_mode & S_IWUSR) && overlay_enabled() &&
         overlay_path(dirfd, target)) st->st_mode |= S_IWUSR;
 }
 
-static int overlay_read(const char *name, int flags, const struct stat *visible) {
-    const char *game = strchr(name, '/');
-    const char *relative = game ? strchr(game + 1, '/') : NULL;
-    if (!relative || game == name) { errno = EACCES; return -1; }
-    char path[PATH_MAX];
-    if (snprintf(path, sizeof(path), "%s/../remote-overlays/%.*s/files%s",
-                 g_ddnatv_root, (int)(game - name), name, relative) >= (int)sizeof(path)) {
-        errno = ENAMETOOLONG;
-        return -1;
-    }
+static int overlay_lock(const char *path, short type) {
+    int fd = libc_syscall(SYS_openat, AT_FDCWD, path, O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct flock range = { .l_type = type, .l_whence = SEEK_SET };
+    if (libc_syscall(SYS_fcntl, fd, F_OFD_SETLKW, &range) == 0) return fd;
+    int saved = errno;
+    libc_syscall(SYS_close, fd);
+    errno = saved;
+    return -1;
+}
+
+static int overlay_open_local(const char *path, int flags, const struct stat *visible) {
     int fd = libc_syscall(SYS_openat, AT_FDCWD, path, flags | O_NOFOLLOW, 0);
     if (fd < 0) return -1;
     struct stat local;
@@ -101,6 +129,35 @@ static int overlay_read(const char *name, int flags, const struct stat *visible)
         errno = ESTALE;
         return -1;
     }
+    return fd;
+}
+
+static int overlay_read(const char *name, const char *target, int flags, const struct stat *visible) {
+    const char *game = strchr(name, '/');
+    const char *relative = game ? strchr(game + 1, '/') : NULL;
+    if (!relative || game == name) { errno = EACCES; return -1; }
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/../remote-overlays/%.*s/files%s",
+                 g_ddnatv_root, (int)(game - name), name, relative) >= (int)sizeof(path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    int fd = overlay_open_local(path, flags, visible);
+    if (fd >= 0 || (errno != ESTALE && errno != ENOENT)) return fd;
+    char lock_path[PATH_MAX];
+    if (snprintf(lock_path, sizeof(lock_path), "%s/../remote-overlays/%.*s/metadata/lock",
+                 g_ddnatv_root, (int)(game - name), name) >= (int)sizeof(lock_path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    int lock = overlay_lock(lock_path, F_RDLCK);
+    if (lock < 0) return -1;
+    struct stat fresh;
+    if (!libc_syscall(SYS_newfstatat, AT_FDCWD, target, &fresh, AT_SYMLINK_NOFOLLOW))
+        fd = overlay_open_local(path, flags, &fresh);
+    int saved = errno;
+    libc_syscall(SYS_close, lock);
+    errno = saved;
     return fd;
 }
 
@@ -117,7 +174,7 @@ static int overlay_temp(char *pattern, const char *path, int suffix, int flags, 
         if (libc_syscall(SYS_getrandom, bytes, sizeof(bytes), 0) != sizeof(bytes)) return -1;
         for (int i = 0; i < 6; i++) token[i] = "abcdefghijklmnopqrstuvwxyz0123456789"[bytes[i] % 36];
         int result = overlay_mutate(directory ? 'M' : 'W', AT_FDCWD, candidate, -1, NULL,
-                                    directory ? 0 : flags | O_RDWR | O_EXCL | O_CREAT);
+                                    directory ? 0 : flags | O_RDWR | O_EXCL | O_CREAT, directory ? 0700 : 0600);
         if (result >= 0) memcpy(pattern + original - suffix - 6, token, 6);
         if (result >= 0 || errno != EEXIST) return result;
     }

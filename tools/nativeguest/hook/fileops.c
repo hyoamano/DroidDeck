@@ -115,7 +115,7 @@ int unlink(const char *pathname) {
     char stable[PATH_MAX];
     int alias = pathname && ctx_sock_stable_path(pathname, stable, sizeof(stable));
     const char *target = alias ? stable : rewrite_path(pathname, buf, sizeof(buf));
-    int overlay = overlay_mutate('D', AT_FDCWD, target, -1, NULL, 0);
+    int overlay = overlay_mutate('D', AT_FDCWD, target, -1, NULL, 0, 0);
     if (overlay != -2) return overlay;
     if (!alias) unlink_mapped_unix_socket(target);
     dev_t hl_dev = 0;
@@ -140,7 +140,7 @@ int unlinkat(int dirfd, const char *pathname, int flags) {
     char stable[PATH_MAX];
     int alias = pathname && ctx_sock_stable_path(pathname, stable, sizeof(stable));
     const char *target = alias ? stable : ((pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname);
-    int overlay = overlay_mutate('D', dirfd, target, -1, NULL, flags == AT_REMOVEDIR ? 1 : flags ? 2 : 0);
+    int overlay = overlay_mutate('D', dirfd, target, -1, NULL, flags == AT_REMOVEDIR ? 1 : flags ? 2 : 0, 0);
     if (overlay != -2) return overlay;
     if (alias) dirfd = AT_FDCWD;
     dev_t hl_dev = 0;
@@ -165,7 +165,7 @@ int rmdir(const char *pathname) {
     if (!orig_rmdir) orig_rmdir = (int (*)(const char *))dlsym(RTLD_NEXT, "rmdir");
     char buf[PATH_MAX];
     const char *target = rewrite_path(pathname, buf, sizeof(buf));
-    int overlay = overlay_mutate('D', AT_FDCWD, target, -1, NULL, 1);
+    int overlay = overlay_mutate('D', AT_FDCWD, target, -1, NULL, 1, 0);
     if (overlay != -2) return overlay;
     int ret = orig_rmdir(target);
     if (ret != 0 && refused_in_repaired_dir(AT_FDCWD, target)) ret = orig_rmdir(target);
@@ -294,7 +294,7 @@ int mkdir(const char *pathname, mode_t mode) {
     if (!orig_mkdir) orig_mkdir = (int (*)(const char *, mode_t))dlsym(RTLD_NEXT, "mkdir");
     char buf[PATH_MAX];
     const char *target = rewrite_path(pathname, buf, sizeof(buf));
-    int overlay = overlay_mutate('M', AT_FDCWD, target, -1, NULL, 0);
+    int overlay = overlay_mutate('M', AT_FDCWD, target, -1, NULL, 0, mode | NEW_DIR_OWNER_RIGHTS);
     if (overlay != -2) return overlay;
     int ret = orig_mkdir(target, mode | NEW_DIR_OWNER_RIGHTS);
     if (ret != 0 && refused_in_repaired_dir(AT_FDCWD, target)) ret = orig_mkdir(target, mode | NEW_DIR_OWNER_RIGHTS);
@@ -308,7 +308,7 @@ int mkdirat(int dirfd, const char *pathname, mode_t mode) {
     DDNATV_AT_REMAP(dirfd, pathname);
     char buf[PATH_MAX];
     const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
-    int overlay = overlay_mutate('M', dirfd, target, -1, NULL, 0);
+    int overlay = overlay_mutate('M', dirfd, target, -1, NULL, 0, mode | NEW_DIR_OWNER_RIGHTS);
     if (overlay != -2) return overlay;
     int ret = orig_mkdirat(dirfd, target, mode | NEW_DIR_OWNER_RIGHTS);
     if (ret != 0 && refused_in_repaired_dir(dirfd, target)) ret = orig_mkdirat(dirfd, target, mode | NEW_DIR_OWNER_RIGHTS);
@@ -369,7 +369,7 @@ int rename(const char *oldpath, const char *newpath) {
     char buf2[PATH_MAX];
     const char *target_old = rewrite_path(oldpath, buf1, sizeof(buf1));
     const char *target_new = rewrite_path(newpath, buf2, sizeof(buf2));
-    int overlay = overlay_mutate('R', AT_FDCWD, target_old, AT_FDCWD, target_new, 0);
+    int overlay = overlay_mutate('R', AT_FDCWD, target_old, AT_FDCWD, target_new, 0, 0);
     if (overlay != -2) return overlay;
     dev_t hl_dev = 0;
     ino_t hl_ino = 0;
@@ -400,7 +400,7 @@ int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpat
     char buf2[PATH_MAX];
     const char *target_old = (oldpath && oldpath[0] == '/') ? rewrite_path(oldpath, buf1, sizeof(buf1)) : oldpath;
     const char *target_new = (newpath && newpath[0] == '/') ? rewrite_path(newpath, buf2, sizeof(buf2)) : newpath;
-    int overlay = overlay_mutate('R', olddirfd, target_old, newdirfd, target_new, 0);
+    int overlay = overlay_mutate('R', olddirfd, target_old, newdirfd, target_new, 0, 0);
     if (overlay != -2) return overlay;
     dev_t hl_dev = 0;
     ino_t hl_ino = 0;
@@ -436,7 +436,7 @@ int renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpa
     char buf2[PATH_MAX];
     const char *target_old = (oldpath && oldpath[0] == '/') ? rewrite_path(oldpath, buf1, sizeof(buf1)) : oldpath;
     const char *target_new = (newpath && newpath[0] == '/') ? rewrite_path(newpath, buf2, sizeof(buf2)) : newpath;
-    int overlay = overlay_mutate('R', olddirfd, target_old, newdirfd, target_new, flags);
+    int overlay = overlay_mutate('R', olddirfd, target_old, newdirfd, target_new, flags, 0);
     if (overlay != -2) return overlay;
     dev_t hl_dev = 0;
     ino_t hl_ino = 0;
@@ -743,7 +743,7 @@ int truncate(const char *path, off_t length) {
     char buf[PATH_MAX];
     const char *target = rewrite_path_follow(path, buf, sizeof(buf));
     if (length < 0) { errno = EINVAL; return -1; }
-    int fd = remote_open(AT_FDCWD, target, O_WRONLY | (length ? 0 : O_TRUNC));
+    int fd = remote_open(AT_FDCWD, target, O_WRONLY | (length ? 0 : O_TRUNC), 0);
     if (fd == -1) return -1;
     if (fd >= 0) {
         int result = length ? ftruncate(fd, length) : 0;

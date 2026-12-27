@@ -1,11 +1,13 @@
 #!/usr/bin/python3
 import ctypes as C
+from contextlib import contextmanager, nullcontext
 import functools
 import json
 import os
 from pathlib import Path
 import re
 import runpy
+import select
 import shlex
 import signal
 import subprocess
@@ -26,6 +28,8 @@ REMOTE_ROOT = Path("/mnt/ddremote")
 PARKED = ".droiddeck-parked"
 BASE_ID = 76561197960265728
 SPACEWAR = 480
+WATCH_INTERVAL = 30
+GAME_START_TIMEOUT = 20 * 60
 
 
 def read_json(path, default):
@@ -270,9 +274,14 @@ def game_running():
         return False
     for pid in pids:
         try:
-            with open("/proc/%s/comm" % pid) as f:
-                if f.read().strip() == "wineserver":
-                    return True
+            with open("/proc/%s/comm" % pid, "rb") as f:
+                name = f.read().strip()
+            if name == b"wineserver":
+                return True
+            if name == b"reaper":
+                with open("/proc/%s/cmdline" % pid, "rb") as f:
+                    if b"SteamLaunch\x00AppId=" in f.read(4096):
+                        return True
         except OSError:
             pass
     return False
@@ -297,51 +306,121 @@ def prompt_files():
     return folder / "steam-import.json", folder / "steam-import.answer"
 
 
-def launch_guard(steam_root):
+def launch_guard(steam_root, clock=time.monotonic):
     log = Path(steam_root) / "logs/console_log.txt"
     try:
-        offset = log.stat().st_size
+        stat = log.stat()
+        inode, offset = stat.st_ino, stat.st_size
     except OSError:
-        offset = 0
-    launching = os.environ.get("DD_STEAM_GAME_LAUNCH") == "1"
+        inode, offset = None, 0
+    deadlines = {}
+    if os.environ.get("DD_STEAM_GAME_LAUNCH") == "1":
+        deadlines[None] = clock() + GAME_START_TIMEOUT
 
-    def blocked():
-        nonlocal offset, launching
-        if not launching:
-            try:
+    def blocked(scan=True):
+        nonlocal inode, offset
+        now = clock()
+        try:
+            stat = log.stat()
+            if inode != stat.st_ino or offset != stat.st_size:
                 with log.open("rb") as source:
-                    end = source.seek(0, os.SEEK_END)
-                    source.seek(offset if offset <= end else 0)
+                    if inode != stat.st_ino or offset > stat.st_size:
+                        inode, offset = stat.st_ino, 0
+                    source.seek(offset)
                     for line in source:
-                        if b"GameAction [AppID " in line and b" : LaunchApp " in line:
-                            launching = True
+                        if not line.endswith(b"\n"):
+                            offset = source.tell() - len(line)
                             break
-                    offset = source.tell()
-            except OSError:
-                pass
-        return launching or game_running()
+                        offset = source.tell()
+                        action = re.search(rb"GameAction \[AppID (\d+)[^\]]*\] : LaunchApp (.*)", line)
+                        if action:
+                            deadlines.pop(None, None)
+                            if re.search(rb"\b(?:Failed|Cancell?ed|Aborted)\b", action[2], re.I):
+                                deadlines.pop(action[1], None)
+                            else:
+                                deadlines[action[1]] = now + (WATCH_INTERVAL if b"Completed" in action[2] else GAME_START_TIMEOUT)
+                        removed = re.search(rb"Game process removed\s*:\s*AppID (\d+)", line)
+                        if removed:
+                            deadlines.pop(None, None)
+                            deadlines.pop(removed[1], None)
+        except OSError:
+            pass
+        if scan and game_running():
+            deadlines.clear()
+            return True
+        for appid in list(deadlines):
+            if deadlines[appid] <= now:
+                del deadlines[appid]
+        return bool(deadlines)
 
     return blocked
 
 
-def ask_restart(names, timeout=600, clock=None, sleep=None, blocked=None):
-    clock, sleep = clock or time.monotonic, sleep or time.sleep
+@contextmanager
+def prompt_wait(folder, log):
+    fd = -1
+    try:
+        libc = C.CDLL(None)
+        fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if fd >= 0:
+            moved_to, modify = 0x80, 0x02
+            if (libc.inotify_add_watch(fd, os.fsencode(folder), moved_to) < 0 or
+                    (log and libc.inotify_add_watch(fd, os.fsencode(log), modify) < 0)):
+                os.close(fd)
+                fd = -1
+    except (AttributeError, OSError):
+        if fd >= 0:
+            os.close(fd)
+        fd = -1
+
+    if fd >= 0:
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+
+    def wait(seconds):
+        if fd < 0:
+            time.sleep(min(1, seconds))
+        elif poller.poll(max(1, int(seconds * 1000))):
+            os.read(fd, 65536)
+
+    try:
+        yield wait
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def ask_restart(names, timeout=600, clock=None, sleep=None, blocked=None, log=None):
+    clock = clock or time.monotonic
     blocked = blocked or game_running
     ask, answer = prompt_files()
     token = str(time.time_ns())
     answer.unlink(missing_ok=True)
-    session = Path(os.environ.get("DD_DEBUG_DIR", "")).name
+    try:
+        session = ask.with_suffix(".session").read_text().strip()
+    except OSError:
+        session = Path(os.environ.get("DD_DEBUG_DIR", "")).name
     save_json(ask, {"token": token, "games": names, "session": session})
     try:
-        deadline = clock() + timeout
-        while clock() < deadline:
-            reply = read_json(answer, None)
-            if isinstance(reply, dict) and reply.get("token") == token:
-                return reply.get("choice") == "now"
-            if blocked():
-                return None
-            sleep(1)
-        return False
+        with nullcontext(sleep) if sleep else prompt_wait(ask.parent, log) as wait:
+            now = next_scan = clock()
+            deadline = now + timeout
+            while ask.is_file():
+                if answer.is_file():
+                    reply = read_json(answer, None)
+                    if isinstance(reply, dict) and reply.get("token") == token:
+                        return reply.get("choice") == "now"
+                if now >= next_scan:
+                    if blocked():
+                        return None
+                    next_scan = now + WATCH_INTERVAL
+                elif log and blocked(scan=False):
+                    return None
+                if now >= deadline:
+                    return False
+                wait(min(next_scan, deadline) - now)
+                now = clock()
+            return None
     finally:
         ask.unlink(missing_ok=True)
         answer.unlink(missing_ok=True)
@@ -445,25 +524,25 @@ def watch(steam_root, listing):
         elif candidates:
             status = last_status
         if pending and pending != requested and not blocked() and downloads_idle(steam_root):
-            requested = pending
             names = sorted({game["name"] for game in games if candidates.get(game["folder"]) in pending})
             try:
-                choice = ask_restart(names, blocked=blocked)
+                choice = ask_restart(names, blocked=blocked, log=Path(steam_root) / "logs/console_log.txt")
                 if choice is not None:
+                    requested = pending
                     remember_import(steam_root, account, pending, TRIED)
                 if choice is False:
                     remember_import(steam_root, account, pending, LATER)
                 if choice and not blocked() and downloads_idle(steam_root):
                     print("droiddeck-steam-games: restarting the client once to import %s" % pending, flush=True)
                     request_restart(steam_root)
-                else:
+                elif choice is not None:
                     print("droiddeck-steam-games: %s will be imported the next time the client starts" % pending, flush=True)
             except (OSError, subprocess.TimeoutExpired) as error:
                 print("droiddeck-steam-games: restart unavailable: %s" % error, flush=True)
         if status != last_status:
             print("droiddeck-steam-games: " + status, flush=True)
             last_status = status
-        time.sleep(30)
+        time.sleep(WATCH_INTERVAL)
 
 
 def installed_build(folder, appid, installdir):
@@ -573,9 +652,32 @@ def libraries(steam_root):
     return list(dict.fromkeys([Path(steam_root)] + [Path(path) for path in paths]))
 
 
-def ours(manifest, appid):
+def app_state_fields(text):
+    compat = compatibility()
+    tokens = compat["tokenize"](text.removeprefix("\ufeff"))
+    if (len(tokens) < 3 or tokens[0].lower() != '"appstate"' or tokens[1] != "{"
+            or compat["block_end"](tokens, 1) != len(tokens) - 1):
+        return None
+    fields = []
+    i = 2
+    while i < len(tokens) - 1:
+        end = compat["block_end"](tokens, i + 1) + 1 if tokens[i + 1] == "{" else i + 2
+        if end >= len(tokens) or tokens[i] in ("{", "}") or tokens[i + 1] == "}":
+            return None
+        fields.append(tokens[i:end])
+        i = end
+    return fields
+
+
+def ours(manifest, appid, check_id=False):
     try:
-        return re.search(rf'"installdir"\s*"DroidDeck-{appid}"', manifest.read_text(errors="replace")) is not None
+        text = manifest.read_text(errors="replace")
+        if not check_id:
+            return re.search(rf'"installdir"\s*"DroidDeck-{appid}"', text) is not None
+        fields = app_state_fields(text) or ()
+        ids = [field[1] for field in fields if field[0].lower() == '"appid"']
+        dirs = [field[1] for field in fields if field[0].lower() == '"installdir"']
+        return ids == [f'"{appid}"'] and dirs == [f'"DroidDeck-{appid}"']
     except OSError:
         return False
 
@@ -590,12 +692,24 @@ def unpark(steamapps):
             os.replace(manifest, live)
 
 
+def remote_game(game):
+    return remote_steam_id(game) is not None or Path(game.get("folder", "")).parent.parent == REMOTE_ROOT
+
+
 def seeded(steamapps, game, appid):
     target = steamapps / "common" / f"DroidDeck-{appid}"
     manifest = steamapps / f"appmanifest_{appid}.acf"
     try:
-        return (target.is_symlink() and target.is_dir() and manifest.is_file() and ours(manifest, appid)
-                and os.readlink(target) in (game.get("folder", ""), legacy_path(game.get("folder", ""))))
+        if not (target.is_symlink() and target.is_dir() and manifest.is_file()
+                and os.readlink(target) in (game.get("folder", ""), legacy_path(game.get("folder", "")))):
+            return False
+        remote = remote_game(game)
+        if remote:
+            for root in libraries(steamapps.parent):
+                other = root / "steamapps" / manifest.name
+                if other != manifest and other.is_file() and not other.samefile(manifest):
+                    return False
+        return ours(manifest, appid, check_id=remote)
     except OSError:
         return False
 
@@ -617,22 +731,17 @@ def compatibility():
 
 def refresh_remote_build(text, build):
     compat = compatibility()
-    tokens = compat["tokenize"](text)
-    if tokens[:2] != ['"AppState"', '{'] or compat["block_end"](tokens, 1) != len(tokens) - 1:
+    fields = app_state_fields(text)
+    if fields is None:
         return text
-    kept, previous = tokens[:2], []
+    kept, previous = ['"AppState"', '{'], []
     replaced = {'"buildid"', '"installeddepots"', '"shareddepots"', '"sizeondisk"'}
     for key in ('"UserConfig"', '"MountedConfig"'):
         if key in build:
             replaced.add(key.lower())
-    i = 2
-    while i < len(tokens) - 1:
-        end = compat["block_end"](tokens, i + 1) + 1 if tokens[i + 1] == "{" else i + 2
-        if end >= len(tokens) or tokens[i] in ("{", "}") or tokens[i + 1] == "}":
-            return text
-        dest = previous if tokens[i].lower() in replaced else kept
-        dest.extend(tokens[i:end])
-        i = end
+    for field in fields:
+        dest = previous if field[0].lower() in replaced else kept
+        dest.extend(field)
     updated = compat["tokenize"](build)
     if updated == previous:
         return text
@@ -666,7 +775,7 @@ def seed_install(steam_root, game, appid):
                       and not os.path.lexists(previous.parent) and source.is_dir()
                       and not (steamapps / "downloading" / str(appid)).exists()
                       and not any((root / "steamapps" / manifest.name).is_file()
-                                  and (root != Path(steam_root) or not ours(manifest, appid))
+                                  and (root != Path(steam_root) or not ours(manifest, appid, check_id=True))
                                   for root in libraries(steam_root)))
     if previous and previous != source and (str(previous) == legacy_path(source) or removed_remote):
         relink = target.with_name(name + ".droiddeck")
@@ -678,7 +787,9 @@ def seed_install(steam_root, game, appid):
         if existing.is_file():
             if not (existing == manifest and source.is_dir() and target.is_symlink()
                     and os.readlink(target) == str(source)):
-                return True
+                return not remote_game(game)
+            if remote_game(game) and not seeded(steamapps, game, appid):
+                return False
             text = existing.read_text()
             staging = (steamapps / "downloading" / str(appid)).exists()
             if remote and staging:
@@ -709,7 +820,7 @@ def seed_install(steam_root, game, appid):
         with manifest.open("x") as output:
             output.write(content)
     except FileExistsError:
-        pass
+        return not remote_game(game) or seeded(steamapps, game, appid)
     return True
 
 
@@ -843,7 +954,7 @@ def route(steam_root, acct, games):
                 print(f"droiddeck-steam-games: {game.get('name', appid)} stays a shortcut this session: it could not be linked as Steam app {appid}")
             except OSError as error:
                 print(f"droiddeck-steam-games: import unavailable ({error})")
-        elif named and (not remote_steam_id(game) or current) and seeded(steamapps, game, appid):
+        elif named and (not remote_game(game) or current) and seeded(steamapps, game, appid):
             routes[str(game["appid"])] = appid
             continue
         share_prefix(steam_root, game)

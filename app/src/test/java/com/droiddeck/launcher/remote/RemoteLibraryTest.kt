@@ -114,6 +114,22 @@ class RemoteLibraryTest {
         assertEquals(0L, word(slot + 32))
     }
 
+    @Test fun lateCallbacksCannotChangeAReplacementServersTable() {
+        val file = tmp.newFile()
+        val previous = RemoteIdentities(file, writable = true)
+        val held = previous.register(86, 2, 500, 9)
+        previous.close()
+        val current = RemoteIdentities(file, writable = true)
+        current.setActive(true)
+        current.register(86, 2, 600, 10)
+        val snapshot = file.readBytes()
+        previous.markWritable()
+        previous.setActive(false)
+        held.close()
+        assertArrayEquals(snapshot, file.readBytes())
+        assertThrows(IllegalStateException::class.java) { previous.register(86, 3, 500, 12) }
+    }
+
     @Test fun exhaustedSlotsFailWithoutEvictingOpenFiles() {
         val file = tmp.newFile()
         val ids = RemoteIdentities(file)

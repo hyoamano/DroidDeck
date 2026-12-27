@@ -121,7 +121,7 @@ class AddedGameEditsTest {
     @Test fun anArtChoiceIsKeptAndResetGoesBackToAutomatic() {
         val game = (AddedGames.addExe(app, exe("Games/Celeste/Celeste.exe")) as AddedGames.AddResult.Added).game
         val image = File(game.folder, "cover-alt.png").apply { writeBytes(byteArrayOf(1, 2, 3)) }
-        val option = AddedGameArt.folderImages(game.folder).map { AddedGameArt.Option(AddedGameArt.FOLDER, it.path, it.path) }.single()
+        val option = AddedGameArt.folderImages(app, game.folder).map { AddedGameArt.Option(AddedGameArt.FOLDER, it.path, it.path) }.single()
         assertEquals(image.path, option.full)
 
         assertTrue(AddedGameEdits.setArt(app, game.folder.path, AddedGameArt.Slot.COVER, option))

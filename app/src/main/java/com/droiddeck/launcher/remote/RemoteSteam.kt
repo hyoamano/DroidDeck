@@ -31,6 +31,11 @@ internal data class RemoteSteam(val manual: Int? = null, val detected: Int? = nu
             null
         }
 
+        fun matchesInstall(text: String, appId: Int, dir: String): Boolean {
+            val values = state(text) ?: return false
+            return values["appid"] == appId.toString() && values["installdir"] == dir
+        }
+
         private fun number(value: Any?, allowZero: Boolean = false): String? {
             val text = value as? String ?: return null
             if (text.length !in 1..20 || !text.all { it in '0'..'9' }) return null

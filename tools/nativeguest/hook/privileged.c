@@ -721,15 +721,16 @@ long syscall(long number, ...) {
     if (g_initialized) {
 #ifdef __LP64__
         if (quota_active() && (number == SYS_write || number == SYS_pwrite64 || number == SYS_writev ||
-                               number == SYS_pwritev || number == SYS_ftruncate)) {
+                               number == SYS_pwritev || number == SYS_ftruncate || number == SYS_lseek)) {
             int vector = number == SYS_writev || number == SYS_pwritev;
             int truncating = number == SYS_ftruncate;
             off_t offset = -1;
             if (number == SYS_pwrite64 || number == SYS_pwritev) offset = arg4;
             if (truncating) offset = 0;
             int saved = errno;
+            enum quota_operation op = number == SYS_lseek ? QUOTA_SEEK : truncating ? QUOTA_TRUNCATE : QUOTA_WRITE;
             int lock = quota_begin(arg1, offset, vector ? 0 : truncating ? arg2 : arg3,
-                                   vector ? (const struct iovec *)arg2 : NULL, vector ? arg3 : 0, truncating);
+                                   vector ? (const struct iovec *)arg2 : NULL, vector ? arg3 : 0, op);
             if (lock == -1) return -1;
             errno = saved;
             return quota_finish(lock, call_orig_syscall(number, arg1, arg2, arg3, arg4, arg5, arg6));

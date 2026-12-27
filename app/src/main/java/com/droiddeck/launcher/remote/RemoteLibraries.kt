@@ -7,6 +7,7 @@ import com.droiddeck.launcher.frontend.AddedGames
 import com.droiddeck.launcher.remote.overlay.RemoteOverlay
 import com.droiddeck.launcher.runtime.LinuxRuntime
 import com.droiddeck.launcher.runtime.NativeGuest
+import com.droiddeck.launcher.session.SessionPrefs
 import org.json.JSONObject
 import java.io.Closeable
 import java.io.File
@@ -47,8 +48,18 @@ internal class RemoteLibraries(context: Context) {
             .filter { it.directory || it.name.endsWith(".exe", true) }
             .sortedWith(compareByDescending<RemoteEntry> { it.directory }.thenBy { it.name.lowercase() })
 
-    private fun games() = prefs.all.keys.filter { it.startsWith("game.") }.associateWith {
-        JSONObject(requireNotNull(prefs.getString(it, null)))
+    private fun games(): Map<String, JSONObject> = buildMap {
+        for ((key, value) in prefs.all) {
+            if (!key.startsWith("game.") || !validSegment(key.removePrefix("game.")) || value !is String) continue
+            val game = runCatching {
+                JSONObject(value).also {
+                    require(validSegment(it.getString("name")) && it.getString("library").isNotBlank())
+                    checkedPath(it.getString("root"), allowRoot = true)
+                    if (it.has("exe")) checkedPath(it.getString("exe"))
+                }
+            }.getOrNull() ?: continue
+            put(key, game)
+        }
     }
 
     fun forget(library: RemoteLibrary): Boolean = synchronized(changes) {
@@ -59,14 +70,15 @@ internal class RemoteLibraries(context: Context) {
     class DuplicateGame : Exception()
     class RuntimeUnavailable : Exception()
 
-    private fun gameRoot(root: String, exe: String) = root.ifEmpty { exe.substringBefore('/', "") }
-
-    private fun JSONObject.gameRoot() = gameRoot(getString("root"), optString("exe"))
+    private fun JSONObject.gameRoot(): String {
+        val root = getString("root")
+        return if (root.isEmpty() && !optBoolean("shareRoot")) optString("exe").substringBefore('/', "") else root
+    }
 
     private fun record(folder: File): JSONObject? {
         if (!AddedGames.remoteFolder(app, folder)) return null
         val data = prefs.getString("game.${folder.parentFile!!.name}", null) ?: return null
-        return JSONObject(data).takeIf { it.getString("name") == folder.name }
+        return runCatching { JSONObject(data).takeIf { it.getString("name") == folder.name } }.getOrNull()
     }
 
     private fun JSONObject.steam() = RemoteSteam(
@@ -93,25 +105,67 @@ internal class RemoteLibraries(context: Context) {
     }
 
     fun recover() {
-        for ((key, game) in games()) {
+        recoverCatalog(replayOverlays = true)
+    }
+
+    fun recoverCatalog(entries: List<AddedExes.Entry>? = null, replayOverlays: Boolean = false): Boolean {
+        val records = games()
+        if (records.isEmpty()) return false
+        var changed = false
+        val registered = (entries ?: AddedExes.list(app)).mapTo(HashSet()) { it.folder }
+        val removed = SessionPrefs.removedAddedGames(app).toSet()
+        for ((key, saved) in records) {
             val base = File(mount, key.removePrefix("game."))
-            val folder = File(base, game.getString("name"))
-            val root = game.gameRoot()
-            val target = if (game.getString("root").isEmpty() && root.isNotEmpty()) File(folder, checkedPath(root)) else folder
-            val backup = File(mount, ".previous-${base.name}")
+            val folder = File(base, saved.getString("name"))
+            if (folder.path in removed) {
+                removeGame(folder)
+                changed = true
+                continue
+            }
+            if (!replayOverlays && folder.path in registered && !prefs.contains("refresh.${base.name}")) continue
             overlay(folder).locked {
-                require(target.canonicalFile == File(mount.canonicalFile, target.relativeTo(mount).path))
-                restoreView(folder, target, backup)
+                synchronized(changes) {
+                    val game = record(folder) ?: return@synchronized
+                    val root = game.gameRoot()
+                    val target = if (game.getString("root").isEmpty() && root.isNotEmpty()) File(folder, checkedPath(root)) else folder
+                    require(target.canonicalFile == File(mount.canonicalFile, target.relativeTo(mount).path))
+                    restoreView(folder, target, File(mount, ".previous-${base.name}"))
+                    if (folder.path !in registered) {
+                        restoreRegistration(folder, game)
+                        changed = true
+                    }
+                }
             }
         }
+        return changed
+    }
+
+    private fun restoreRegistration(folder: File, game: JSONObject) {
+        val relative = game.optString("exe")
+        if (!relative.endsWith(".exe", true) || folder.path in SessionPrefs.removedAddedGames(app)) return
+        val exe = File(folder, checkedPath(relative))
+        if (!exe.isFile || exe.canonicalFile != File(mount.canonicalFile, exe.relativeTo(mount).path) ||
+            AddedGames.guestPath(app, exe) == null) return
+        if (SessionPrefs.addedGameExe(app, folder.path).isEmpty()) SessionPrefs.setAddedGameExe(app, folder.path, exe.path)
+        AddedExes.putIfAbsent(app, AddedExes.Entry(folder.path, exe.path))
     }
 
     private fun restoreView(folder: File, target: File, backup: File) {
+        val base = folder.parentFile!!
+        val pending = "refresh.${base.name}"
+        val rollback = prefs.contains(pending)
         if (backup.exists()) {
             require(!Files.isSymbolicLink(backup.toPath()) && backup.isDirectory)
+            if (rollback && target.exists()) {
+                Files.move(target.toPath(), File(base, ".import-${UUID.randomUUID()}").toPath())
+            }
             if (target.exists()) removeTree(backup) else Files.move(backup.toPath(), target.toPath())
+        } else if (rollback && !prefs.getBoolean(pending, false) && target.exists()) {
+            removeTree(target)
+            check(!target.exists())
         }
-        folder.parentFile!!.listFiles()?.filter { it.name.startsWith(".import-") && it != folder }?.forEach(::removeTree)
+        if (rollback) check(prefs.edit().remove(pending).commit())
+        base.listFiles()?.filter { it.name.startsWith(".import-") && it != folder }?.forEach(::removeTree)
     }
 
     fun <T> modify(request: String, action: RemoteOverlay.(String, String, String) -> T): T {
@@ -119,6 +173,7 @@ internal class RemoteLibraries(context: Context) {
         val folder = File(mount, "$id/$name")
         requireNotNull(record(folder))
         return overlay(folder).locked {
+            check(!prefs.contains("refresh.$id"))
             val game = requireNotNull(record(folder))
             action(path, game.getString("library"), game.getString("root"))
         }
@@ -169,31 +224,46 @@ internal class RemoteLibraries(context: Context) {
                         current.put("root", location)
                     }
                     check(validMount() && target.canonicalFile == File(mount.canonicalFile, target.relativeTo(mount).path))
-                    if (staging != null) {
-                        if (target.exists()) Files.move(target.toPath(), backup.toPath())
-                        try {
-                            Files.move(staging.toPath(), target.toPath())
-                        } catch (e: Exception) {
-                            if (backup.exists()) Files.move(backup.toPath(), target.toPath())
-                            throw e
-                        }
-                    }
                     val previous = current.steam()
-                    if (moved || scanned.detected != previous.detected || scanned.manifest.toString() != previous.manifest.toString()) {
-                        current.updateSteam(scanned)
-                        check(prefs.edit().putString("game.${base.name}", current.toString()).commit())
-                    }
-                    if (backup.exists()) removeTree(backup)
+                    val changed = moved || scanned.detected != previous.detected || scanned.manifest.toString() != previous.manifest.toString()
+                    if (changed) current.updateSteam(scanned)
+                    if (staging != null || changed) publishView(folder, target, backup, staging, current)
                 }
+                if (backup.exists()) removeTree(backup)
             } finally {
                 if (staging?.exists() == true) staging.deleteRecursively()
             }
         }
     }
 
-    fun gameName(folder: File): String {
-        val record = prefs.getString("game.${folder.parentFile?.name}", null) ?: return folder.name
-        return JSONObject(record).gameRoot().substringAfterLast('/').ifEmpty { folder.name }
+    private fun publishView(folder: File, target: File, backup: File, staging: File?, game: JSONObject) {
+        val id = folder.parentFile!!.name
+        val pending = "refresh.$id"
+        val key = "game.$id"
+        val before = requireNotNull(prefs.getString(key, null))
+        val existed = target.exists()
+        try {
+            if (staging != null) {
+                // The old route remains authoritative until the same commit clears the rollback marker.
+                check(prefs.edit().putBoolean(pending, existed).commit())
+                if (existed) Files.move(target.toPath(), backup.toPath())
+                Files.move(staging.toPath(), target.toPath())
+            }
+            if (!prefs.edit().putString(key, game.toString()).remove(pending).commit()) {
+                val restore = prefs.edit().putString(key, before)
+                if (staging != null) restore.putBoolean(pending, existed)
+                restore.commit()
+                throw IOException("Remote refresh commit failed")
+            }
+        } catch (error: Exception) {
+            restoreView(folder, target, backup)
+            throw error
+        }
+    }
+
+    fun gameName(folder: File): String? = synchronized(changes) {
+        if (prefs.contains("refresh.${folder.parentFile?.name}")) return null
+        runCatching { record(folder)?.gameRoot()?.substringAfterLast('/')?.ifEmpty { folder.name } }.getOrNull()
     }
 
     private fun checkNew(library: String, root: String) {
@@ -203,18 +273,19 @@ internal class RemoteLibraries(context: Context) {
         }
     }
 
-    fun importGame(library: RemoteLibrary, root: String, path: String, checkActive: () -> Unit): File {
+    fun importGame(library: RemoteLibrary, root: String?, path: String, checkActive: () -> Unit): File {
         if (!LinuxRuntime.isInstalled(app) || !NativeGuest.nextSession(app)) throw RuntimeUnavailable()
         return importFrom(library, root, path, checkActive) { connect(library.id) }
     }
 
     internal fun importFrom(
-        library: RemoteLibrary, selectedRoot: String, path: String, checkActive: () -> Unit,
+        library: RemoteLibrary, selectedRoot: String?, path: String, checkActive: () -> Unit,
         openStorage: () -> RemoteStorage,
     ): File {
         checkedPath(path)
-        require(selectedRoot.isEmpty() || path.startsWith("$selectedRoot/"))
-        val root = RemoteSteam.gameRoot(path) ?: gameRoot(selectedRoot, path)
+        require(selectedRoot.isNullOrEmpty() || path.startsWith("$selectedRoot/"))
+        val root = RemoteSteam.gameRoot(path) ?: selectedRoot ?: path.substringBeforeLast('/', "")
+        recoverCatalog()
         checkNew(library.id, root)
         val relative = if (root.isEmpty()) path else path.removePrefix("$root/")
         val name = (if (root.isEmpty()) library.label else root).substringAfterLast('/')
@@ -224,7 +295,7 @@ internal class RemoteLibraries(context: Context) {
         val folder = File(base, name)
         check(validMount())
         check(base.mkdirs())
-        try {
+        val game = try {
             var detected = RemoteSteam()
             val exe = openStorage().use { storage ->
                 RemoteTree.create(storage, root, relative, folder, checkActive = checkActive, onScanned = { index ->
@@ -236,8 +307,9 @@ internal class RemoteLibraries(context: Context) {
                 checkNew(library.id, root)
                 val record = JSONObject().put("library", library.id).put("root", root).put("name", name).put("exe", relative)
                     .updateSteam(detected)
-                check(prefs.edit().putString("game.$id", record.toString()).commit())
+                if (root.isEmpty()) record.put("shareRoot", true)
                 try {
+                    check(prefs.edit().putString("game.$id", record.toString()).commit())
                     AddedGames.registerRemote(app, folder, exe)
                 } catch (e: Exception) {
                     prefs.edit().remove("game.$id").commit()
@@ -245,22 +317,26 @@ internal class RemoteLibraries(context: Context) {
                     throw e
                 }
             }
-            return folder
         } catch (e: Exception) {
             removeTree(base)
             throw e
         }
+        AddedGames.publishRemote(app, game)
+        return folder
     }
 
-    fun resolve(request: String): RemoteTarget {
+    fun resolve(request: String): RemoteTarget = resolve(request) { it }
+
+    fun <T> resolve(request: String, read: (RemoteTarget) -> T): T = synchronized(changes) {
         val parts = checkedPath(request).split('/', limit = 3)
         require(parts.size == 3)
+        check(!prefs.contains("refresh.${parts[0]}"))
         val game = JSONObject(requireNotNull(prefs.getString("game.${parts[0]}", null)))
         require(parts[1] == game.getString("name"))
         val file = File(mount, request)
         require(validMount() && file.isFile && file.canonicalFile == File(mount.canonicalFile, request))
         val root = game.getString("root")
-        return RemoteTarget(game.getString("library"), if (root.isEmpty()) parts[2] else "$root/${parts[2]}", file)
+        read(RemoteTarget(game.getString("library"), if (root.isEmpty()) parts[2] else "$root/${parts[2]}", file))
     }
 
     fun removeGame(folder: File) {
@@ -268,11 +344,12 @@ internal class RemoteLibraries(context: Context) {
         if (record(folder) == null) return
         overlay(folder).locked {
             synchronized(changes) {
-                if (record(folder) == null) return@synchronized
-                check(prefs.edit().remove("game.${base.name}").commit())
+                if (record(folder) == null) return@locked
+                check(prefs.edit().remove("game.${base.name}").remove("refresh.${base.name}").commit())
                 AddedExes.drop(app, folder.path)
-                removeTree(base)
             }
+            removeTree(base)
+            removeTree(File(mount, ".previous-${base.name}"))
         }
     }
 

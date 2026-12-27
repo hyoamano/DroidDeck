@@ -1,8 +1,11 @@
 package com.droiddeck.launcher.session
 
 import com.droiddeck.launcher.remote.RemoteFileServer
+import com.droiddeck.launcher.remote.RemoteTree
 import com.droiddeck.launcher.core.AddonPack
+import com.droiddeck.launcher.frontend.AddedGames
 import com.droiddeck.launcher.frontend.SteamInputOverride
+import com.droiddeck.launcher.frontend.SteamShortcuts
 import com.droiddeck.launcher.gpu.LinuxVulkanDriver
 import com.droiddeck.launcher.gpu.LinuxVulkanDriverManager
 import com.droiddeck.launcher.gpu.SystemVulkanDriver
@@ -520,6 +523,7 @@ class SessionService : Service() {
             ?.trim()
             ?.takeIf(GameLaunchLink::validId)
             ?: steamUrlGameId
+        SteamImportPrompt.launching()
         SessionState.gameId = resolvedGameId
         SessionState.fpsLimit = SessionPrefs.savedFpsLimit(this, SessionPrefs.fpsLimitKey(SessionState.mode, resolvedGameId))
         SessionPrefs.setActiveScreenEffectsProfile(
@@ -750,6 +754,16 @@ class SessionService : Service() {
             Log.i(TAG, "session stopped while earlier session logs were being collected")
             return
         }
+        val steamHere = SessionState.mode == MODE_STEAM || SessionState.mode == MODE_DESKTOP
+        val filesReady = !NativeGuest.enabled(this) || launchFilesReady(
+            this, steamHere, SessionState.gameId ?: restoreFrom?.gameId, SessionState.program, SessionState.programArgs,
+        ) { remoteFiles?.awaitReady() == true }
+        if (!stillStarting()) return
+        if (!filesReady) {
+            failSession(gen, "REMOTE_FILES_FAILED", getString(R.string.remote_service_failed), -1)
+            stopSession(-1, gen)
+            return
+        }
         SessionArtifacts.hurried { SessionArtifacts.finishAbandoned(this, beforeGuestStart = true) }
         VacDiagnostics.arm(this)
         com.droiddeck.launcher.agent.AgentGuest.reset(this, gameFocusListener)
@@ -785,7 +799,6 @@ class SessionService : Service() {
         val output = SessionState.output
         val size = output.size
         val guest = ArrayList<String>()
-        val steamHere = SessionState.mode == MODE_STEAM || SessionState.mode == MODE_DESKTOP
         runCatching { SessionEvents.step("components-xbox") { XboxBackCompatComponents.ensure(this) } }
             .onSuccess { if (it != null) Log.i(TAG, it) }
             .onFailure { Log.w(TAG, "original Xbox components", it) }
@@ -902,6 +915,7 @@ class SessionService : Service() {
                 com.droiddeck.launcher.frontend.AddedGamesPublisher.log(added)
                 SessionEvents.step("added-games-listing") { com.droiddeck.launcher.frontend.AddedGames.writeListing(this, added) }
             }
+            if (steamHere) SteamImportPrompt.begin(root, sessionDir.name)
             guest.add("DD_ADDED_GAMES=" + listing.path)
             if (steamHere && SteamImportPrompt.gameRequested()) guest.add("DD_STEAM_GAME_LAUNCH=1")
             if (steamHere) runCatching {
@@ -2437,6 +2451,7 @@ class SessionService : Service() {
         pendingSteamTrainers = trainers?.takeIf { it.isNotEmpty() }
         pendingSteamTrainerGame = trainerGame?.takeIf { it.isNotEmpty() }
         pendingSteamGameExitWatchToken = ++gameExitWatchToken
+        SteamImportPrompt.launching()
         SessionState.gameId = accepted
         val effectsProfileId = SessionPrefs.screenEffectsProfileId(MODE_STEAM, accepted, null)
         SessionPrefs.setActiveScreenEffectsProfile(this, effectsProfileId)
@@ -2615,6 +2630,7 @@ class SessionService : Service() {
 
     private fun clearActiveScreenEffectsProfile(gameId: String, gen: Int, token: Int) {
         if (token != gameExitWatchToken || gen != sessionGen || !SessionState.running || SessionState.stopRequested) return
+        SteamImportPrompt.finished(gameId)
         val gameProfileId = SessionPrefs.screenEffectsProfileId(MODE_STEAM, gameId, null)
         if (SessionPrefs.activeScreenEffectsProfileId(this) != gameProfileId) return
         SessionPrefs.setActiveScreenEffectsProfile(this, null)
@@ -3681,6 +3697,29 @@ class SessionService : Service() {
 
     companion object {
         private const val TAG = "SessionService"
+
+        internal fun launchFilesReady(
+            context: Context, steamHere: Boolean, gameId: String?, program: String?, args: List<String>, awaitReady: () -> Boolean,
+        ): Boolean {
+            val mount = "/${RemoteTree.MOUNT}/"
+            val explicit = program?.startsWith(mount) == true || args.any { it.startsWith(mount) }
+            if (explicit) return awaitReady()
+            if (steamHere) return awaitReady() || !remoteGame(context, gameId?.toULongOrNull()?.toLong())
+            val launch = NoSteamLaunch.attach(program, args) ?: return true
+            return launch.dir != null || !remoteGame(context, launch.appId) || awaitReady()
+        }
+
+        private fun remoteGame(context: Context, id: Long?): Boolean {
+            if (id == null) return false
+            if (id in 1L..Int.MAX_VALUE.toLong()) {
+                val target = AddedGames.seededTarget(context, id.toInt()) ?: return false
+                return target.startsWith("/${RemoteTree.MOUNT}/") || AddedGames.remoteFolder(context, File(target))
+            }
+            val shortcut = if (id in 0x80000000L..0xffffffffL) id else
+                (id ushr 32).takeIf { SteamShortcuts.gameId(it) == id } ?: return false
+            val folder = SessionPrefs.addedGameFolders(context)[shortcut] ?: return false
+            return AddedGames.remoteFolder(context, File(folder))
+        }
 
         internal fun usesFirefoxSoftwareRender(bridge: Boolean, venus: Boolean, systemDriverSteamPath: Boolean, xclipseRadv: Boolean): Boolean =
             !bridge && !venus && !systemDriverSteamPath && xclipseRadv
