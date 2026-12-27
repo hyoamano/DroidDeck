@@ -7,6 +7,10 @@ import java.nio.file.Files
 import java.util.Locale
 
 internal class RemoteIndex(val files: Map<String, Long>, private val links: Map<String, File> = emptyMap()) {
+    fun requireExecutable(exe: String) {
+        if ((files[exe] ?: -1L) < 0) throw IOException("Executable unavailable")
+    }
+
     fun matches(folder: File): Boolean {
         if (!folder.isDirectory || Files.isSymbolicLink(folder.toPath())) return false
         var count = 0
@@ -56,9 +60,12 @@ internal object RemoteTree {
     const val MOUNT = "mnt/ddremote"
 
     fun scan(storage: RemoteStorage, root: String, exe: String, checkActive: () -> Unit): RemoteIndex {
+        require(checkedPath(exe).endsWith(".exe", ignoreCase = true))
+        return scan(storage, root, checkActive).also { it.requireExecutable(exe) }
+    }
+
+    fun scan(storage: RemoteStorage, root: String, checkActive: () -> Unit): RemoteIndex {
         checkedPath(root, allowRoot = true)
-        checkedPath(exe)
-        require(exe.endsWith(".exe", ignoreCase = true))
         val files = linkedMapOf<String, Long>()
         fun visit(remote: String, relative: String, depth: Int) {
             checkActive()
@@ -75,7 +82,6 @@ internal object RemoteTree {
             }
         }
         visit(root, "", 0)
-        if ((files[exe] ?: -1L) < 0) throw IOException("Executable unavailable")
         return RemoteIndex(files)
     }
 

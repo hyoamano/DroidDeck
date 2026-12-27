@@ -14,6 +14,26 @@ class SteamGameProcessTest {
 
     private fun cmdline(vararg args: String) = args.joinToString("\u0000", postfix = "\u0000").toByteArray()
 
+    @Test fun coldLaunchTracksOnlyTheHandoffForThisRequest() {
+        val proc = tmp.newFolder("proc")
+        val receipt = tmp.newFile("steam-game-started")
+        val game = ((3551182975uL shl 32) or 0x02000000uL).toString()
+        val launch = SteamGameProcess.ColdLaunch(receipt, "current", game)
+        val pid = File(proc, "200").apply { mkdirs() }
+        File(pid, "cmdline").writeBytes(cmdline("reaper", "SteamLaunch", "AppId=42", "--", "game.exe"))
+        for (bad in listOf("older\n$game\n42", "current\n1337\n42", "current\n$game\n0", "current\n$game\n2147483648")) {
+            receipt.writeText(bad)
+            assertFalse(SteamGameProcess.running(launch.trackingId(game), proc))
+        }
+        receipt.writeText("current\n$game\n42\n")
+        assertEquals("200", SteamGameProcess.runningPid(launch.trackingId(game), null, proc))
+        assertEquals("123", launch.trackingId("123"))
+        receipt.delete()
+        assertTrue(SteamGameProcess.running(launch.trackingId(game), proc))
+        pid.deleteRecursively()
+        assertFalse(SteamGameProcess.running(launch.trackingId(game), proc))
+    }
+
     @Test fun theSessionsOwnSearchesAreNotAGame() {
         assertFalse(SteamGameProcess.matches(cmdline("pgrep", "-a", "-f", "SteamLaunch AppId=[0-9]"), "976310"))
         assertFalse(SteamGameProcess.matches(cmdline("pgrep", "-f", "reaper SteamLaunch"), "976310"))

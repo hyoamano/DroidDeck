@@ -24,6 +24,19 @@ class SteamGameProcessWindowTest {
         assertTrue(SteamGameProcess.windowOpen("3405340", focus(Triple(4194305L, 769L, 9000L), Triple(6291457L, 3405340L, 28857L)), proc))
     }
 
+    @Test fun mappedShortcutTracksTheNativeWindowAfterReaperExits() {
+        val proc = tmp.newFolder("proc")
+        proc.resolve("28857").mkdir()
+        val game = ((3551182975uL shl 32) or 0x02000000uL).toString()
+        val receipt = tmp.newFile("steam-game-started").apply { writeText("launch\n$game\n42\n") }
+        val launch = SteamGameProcess.ColdLaunch(receipt, "launch", game)
+        val snapshot = focus(Triple(6291457L, 42L, 28857L))
+        assertFalse(SteamGameProcess.windowOpen(game, snapshot, proc))
+        assertTrue(SteamGameProcess.windowOpen(launch.trackingId(game), snapshot, proc))
+        proc.resolve("28857").delete()
+        assertFalse(SteamGameProcess.windowOpen(launch.trackingId(game), snapshot, proc))
+    }
+
     @Test fun aWindowLeftInTheSnapshotAfterItsProcessEndedIsNot() {
         val proc = tmp.newFolder("proc")
         assertFalse(SteamGameProcess.windowOpen("3405340", focus(Triple(6291457L, 3405340L, 28857L)), proc))

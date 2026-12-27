@@ -50,6 +50,10 @@ int main(int argc, char **argv) {
     g_ddnatv_root_len = strlen(g_ddnatv_root);
     remote_init();
     assert(remote_ids || !strcmp(argv[4], "missing"));
+    if (!strcmp(argv[4], "recovery")) {
+        assert(remote_open(AT_FDCWD, argv[2], O_RDONLY, 0) == -1 && errno == EIO);
+        return 0;
+    }
     assert(remote_open(AT_FDCWD, "/etc/hosts", O_RDONLY, 0) == -2);
     assert(remote_open(AT_FDCWD, argv[2], O_WRONLY, 0) == -1 && errno == EROFS);
     assert(remote_open(AT_FDCWD, argv[2], O_TRUNC | O_RDONLY, 0) == -1 && errno == EROFS);
@@ -142,6 +146,12 @@ class NativeRemoteTest(unittest.TestCase):
                         if process.poll() is None:
                             process.kill()
             subprocess.run(command("offline"), check=True, timeout=5)
+            private = base / "remote-overlays/uuid/files/data.pak"
+            private.parent.mkdir(parents=True)
+            os.link(placeholder, private)
+            with table.open("r+b") as ids:
+                ids.write(struct.pack("<Q", 11))
+            subprocess.run(command("recovery"), check=True, timeout=5)
             table.unlink()
             subprocess.run(command("missing"), check=True, timeout=5)
 
@@ -173,6 +183,12 @@ int main(int argc, char **argv) {
     close(tmp);
     int fd = remote_open(dir, "notes", O_RDWR | O_CREAT | O_CLOEXEC, 0777);
     assert(fd >= 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+    int sync_flags[] = { O_DSYNC, O_SYNC };
+    for (int i = 0; i < 2; i++) {
+        int other = remote_open(dir, "notes", O_WRONLY | O_CREAT | sync_flags[i], 0600);
+        assert(other >= 0 && (fcntl(other, F_GETFL) & O_SYNC) == sync_flags[i]);
+        close(other);
+    }
     int local = remote_open(dir, "notes", O_RDONLY, 0);
     assert(local >= 0);
     struct stat a, b;
@@ -227,13 +243,14 @@ int main(int argc, char **argv) {
     int shared = dup(fd);
     assert(fd >= 0 && shared >= 0);
     assert(lseek(fd, 8, SEEK_SET) == 8);
-    int lock = quota_begin(fd, -1, 1, NULL, 0, QUOTA_WRITE);
+    int cancel;
+    int lock = quota_begin(fd, -1, 1, NULL, 0, QUOTA_WRITE, &cancel);
     assert(lock >= 0);
     int other = open("/dev/null", O_RDONLY);
     assert(other >= 0 && lseek(other, 0, SEEK_SET) == 0);
     assert(lseek(shared, 20, SEEK_SET) == -1 && errno == EAGAIN);
     assert(lseek64(shared, 20, SEEK_SET) == -1 && errno == EAGAIN);
-    assert(quota_finish(lock, libc_syscall(SYS_write, fd, "x", 1)) == 1);
+    assert(overlay_finish(lock, cancel, libc_syscall(SYS_write, fd, "x", 1)) == 1);
     assert(lseek(shared, 20, SEEK_SET) == 20);
     assert(write(fd, "x", 1) == -1 && errno == ENOSPC);
     struct stat old;
@@ -242,10 +259,10 @@ int main(int argc, char **argv) {
     overlay_mode(AT_FDCWD, argv[2], &old);
     assert(!(old.st_mode & S_IWUSR));
     assert(rename(argv[4], argv[3]) == 0);
-    lock = quota_begin(fd, -1, 0, NULL, 0, QUOTA_WRITE);
+    lock = quota_begin(fd, -1, 0, NULL, 0, QUOTA_WRITE, &cancel);
     assert(lock >= 0);
     assert(overlay_read(name, argv[2], O_RDONLY, &old) == -1 && errno == EAGAIN);
-    quota_finish(lock, 0);
+    overlay_finish(lock, cancel, 0);
     assert(overlay_read(name, argv[2], O_RDONLY, &old) == -1 && errno == ESTALE);
     assert(rename(argv[5], argv[2]) == 0);
     int fresh = overlay_read(name, argv[2], O_RDONLY, &old);
@@ -258,7 +275,59 @@ int main(int argc, char **argv) {
 """
 
 
+CANCEL_PROBE = PROBE_HEADER + OVERLAY_HEADER + r"""
+#include <pthread.h>
+static int file;
+static void *worker(void *arg) {
+    struct iovec vec = { "x", 1 };
+    assert(!pthread_cancel(pthread_self()));
+    switch ((intptr_t)arg) {
+        case 0: write(file, "x", 1); break;
+        case 1: pwrite(file, "x", 1, 0); break;
+        case 2: writev(file, &vec, 1); break;
+        case 3: pwritev(file, &vec, 1, 0); break;
+    }
+    return NULL;
+}
+int main(int argc, char **argv) {
+    static struct remote_table table = { .active = 7 };
+    remote_ids = &table;
+    file = open(argv[1], O_WRONLY);
+    int lock = open(argv[2], O_RDWR);
+    assert(file >= 0 && lock >= 0);
+    for (intptr_t i = 0; i < 4; i++) {
+        pthread_t t;
+        void *result;
+        assert(!pthread_create(&t, NULL, worker, (void *)i));
+        assert(!pthread_join(t, &result) && result == PTHREAD_CANCELED);
+        struct flock region = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+        assert(!fcntl(lock, F_OFD_SETLK, &region));
+        region.l_type = F_UNLCK;
+        assert(!fcntl(lock, F_OFD_SETLK, &region));
+    }
+    assert(write(file, "ok", 2) == 2);
+    return 0;
+}
+"""
+
+
 class RemoteOverlayTest(unittest.TestCase):
+    def test_cancelled_writes_release_metadata_lock(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            overlay = base / "remote-overlays/uuid"
+            (overlay / "files").mkdir(parents=True)
+            (overlay / "metadata").mkdir()
+            lock = overlay / "metadata/lock"
+            lock.write_text("12")
+            file = overlay / "files/test"
+            file.write_bytes(b"abcd")
+            program = base / "probe"
+            subprocess.run(["cc", "-O2", "-x", "c", "-I", str(ROOT), "-", "-ldl", "-pthread", "-o", str(program)],
+                           input=CANCEL_PROBE, text=True, check=True)
+            subprocess.run([program, file, lock], check=True, timeout=5)
+            self.assertEqual(file.read_bytes(), b"okcd")
+
     def test_seek_and_replacement_share_metadata_lock(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
@@ -304,9 +373,11 @@ class RemoteOverlayTest(unittest.TestCase):
                         requests = [
                             (b"M", 0, b"newdir", 0o750), (b"D", 1, b"newdir", None),
                             (b"M", 0, b"tmp", 0o700), (b"W", 14, b"tmp", 0o600),
-                            (b"W", 6, b"notes", 0o750), (b"D", 1, b"notes", None),
+                            (b"W", 6, b"notes", 0o750), (b"W", 69, b"notes", 0o600),
+                            (b"W", 69, b"notes", 0o600), (b"D", 1, b"notes", None),
                             (b"R", 1, b"notes", None), (b"D", 0, b"notes", None),
                         ]
+                        sync_modes = iter([(1, os.O_DSYNC), (2, os.O_SYNC)])
                         for op, flags, first, mode in requests:
                             with server.accept()[0] as client:
                                 header = flags if mode is None else flags | 0x80
@@ -332,6 +403,12 @@ class RemoteOverlayTest(unittest.TestCase):
                                         client.sendall(bytes([20]))
                                 elif op == b"W" and first == b"tmp":
                                     with tempfile.TemporaryFile() as out:
+                                        rights = array.array("i", [out.fileno()])
+                                        client.sendmsg([b"\0"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)])
+                                elif op == b"W" and flags & 64:
+                                    tag, flag = next(sync_modes)
+                                    self.assertEqual(client.recv(1), bytes([tag]))
+                                    with os.fdopen(os.open(file, os.O_WRONLY | flag), "wb") as out:
                                         rights = array.array("i", [out.fileno()])
                                         client.sendmsg([b"\0"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)])
                                 elif op == b"W":

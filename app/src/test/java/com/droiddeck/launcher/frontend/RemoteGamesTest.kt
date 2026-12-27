@@ -1,5 +1,6 @@
 package com.droiddeck.launcher.frontend
 
+import android.content.ContextWrapper
 import com.droiddeck.launcher.frontend.AddedGameArt.Slot
 import com.droiddeck.launcher.remote.RemoteLibraries
 import com.droiddeck.launcher.remote.RemoteTree
@@ -71,6 +72,32 @@ class RemoteGamesTest {
         RemoteGames(app).update(game.folder, "") {}
         assertEquals(detected, AddedGameArt.resolve(app, game).portrait)
         assertEquals(chosen, AddedGameArt.resolve(app, game).logo)
+    }
+
+    @Test fun automaticCacheAndBothProvidersUseOneMatchAcrossAnEdit() {
+        val game = game()
+        val cache = File(AddedGameArt.cacheDir(app, game), "remote-42")
+        val context = object : ContextWrapper(app) {
+            var edited = false
+            override fun getApplicationContext(): android.content.Context {
+                if (!edited && cache.isDirectory) {
+                    edited = true
+                    RemoteLibraries(app).setAppId(game.folder, "43")
+                }
+                return app
+            }
+        }
+        val calls = mutableListOf<String>()
+        val sources = AddedGameArt.Sources(
+            storeLogo = { false },
+            steamSearch = { error("Unexpected search") },
+            steam = { id, dir, _ -> calls += "steam-$id-${dir.name}"; false },
+            sgdbGame = { _, id, _ -> id },
+            sgdb = { _, id, dir, _ -> calls += "sgdb-$id-${dir.name}"; false },
+        )
+        AddedGameArt.fetchMissing(context, listOf(game), "key", sources)
+        assertTrue(context.edited)
+        assertEquals(listOf("steam-42-remote-42", "sgdb-42-remote-42"), calls)
     }
 
     @Test fun aDownloadStartedBeforeAnAppIdEditCannotReplaceTheNewCover() {

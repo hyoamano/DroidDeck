@@ -116,6 +116,75 @@ class RemoteOverlayTest {
         assertEquals(expected, Files.getPosixFilePermissions(File(view, "temp").toPath()))
     }
 
+    @Test fun removingAnEmptyRemoteDirectoryPrunesOnlyUnusedPrivateParents() {
+        File(view, "d/sub").mkdirs()
+        val rebuilt = layer().locked {
+            writable("d/sub/tmp", true, true, false, ::source).writeText("value")
+            rename("d/sub/tmp", "tmp", false, ::source)
+            merge(RemoteIndex(mapOf("d" to -1L)))
+        }
+        view.deleteRecursively()
+        assertTrue(rebuilt.stage(tmp.root) {}.renameTo(view))
+        assertTrue(File(base, "files/d/sub").isDirectory)
+        layer().locked { delete("d", true) }
+        repeat(2) {
+            layer().locked {
+                assertFalse(File(base, "files/d").exists())
+                assertEquals("value", requireLocal("tmp").readText())
+                assertFalse("d" in merge(RemoteIndex(mapOf("d" to -1L))).files)
+            }
+        }
+    }
+
+    @Test fun replayOfInterruptedDirectoryRemovalPreservesWhiteouts() {
+        layer().locked {}
+        File(base, "files/d/sub/empty").mkdirs()
+        val pending = File(base, "metadata/pending")
+        pending.writeText("delete\td\t\nDELETED\ttrue\td\nDELETED\ttrue\td/sub/remote\n")
+        repeat(2) { layer().locked {} }
+        assertFalse(pending.exists())
+        assertFalse(File(base, "files/d").exists())
+        assertTrue(File(base, "metadata/whiteouts").readText().contains("DELETED\ttrue\td/sub/remote"))
+    }
+
+    @Test fun replayOfRmdirCannotDeleteAReplacementFile() {
+        layer().locked {}
+        val replacement = File(view, "d").apply { writeText("save") }
+        val pending = File(base, "metadata/pending")
+        pending.writeText("rmdir\td\t\nDELETED\ttrue\td\n")
+        assertEquals(OverlayError.ENOTDIR, assertThrows(OverlayError::class.java) { layer().locked {} }.errno)
+        assertEquals("save", replacement.readText())
+        assertTrue(pending.exists())
+        replacement.delete()
+        layer().locked {}
+        assertFalse(pending.exists())
+    }
+
+    @Test fun privateFilesLinksAndIndexedDirectoriesPreventRemovalBeforePublication() {
+        File(view, "d").mkdir()
+        val dir = File(base, "files/d").apply { mkdirs() }
+        fun refused() {
+            layer().locked {
+                assertEquals(OverlayError.ENOTEMPTY, assertThrows(OverlayError::class.java) { delete("d", true) }.errno)
+            }
+            assertTrue(File(view, "d").isDirectory)
+            assertFalse(File(base, "metadata/pending").exists())
+        }
+        val unknown = File(dir, "unknown").apply { writeText("save") }
+        refused()
+        assertEquals("save", unknown.readText())
+        unknown.delete()
+        val target = tmp.newFolder("outside")
+        Files.createSymbolicLink(unknown.toPath(), target.toPath())
+        refused()
+        assertTrue(target.isDirectory && Files.isSymbolicLink(unknown.toPath()))
+        unknown.delete()
+        layer().locked { mkdir("d/kept") }
+        File(view, "d/kept").delete()
+        refused()
+        assertTrue(File(dir, "kept").isDirectory)
+    }
+
     @Test fun renameReplaceWhiteoutAndRecreate() {
         remote()
         remote("gone")

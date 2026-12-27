@@ -62,7 +62,7 @@ class SteamColdLaunchTest(unittest.TestCase):
                    AGENT_ARGS=str(self.agent_args), SLEEP_ARGS=str(self.sleep_args),
                    AGENT_COUNT=str(self.agent_count), AGENT_STATUS=str(helper_status),
                    FOCUS=focus, FOCUS_COUNT=str(self.focus_count), RUNNING_AFTER=str(running_after),
-                   READY_STATUS=str(ready_status))
+                   READY_STATUS=str(ready_status), DD_STEAM_LAUNCH_TOKEN="session-1-request-2")
         script = self.block + "\nprintf 'ARG:%s\n' \"$@\"\nwait\n"
         url = target if target.startswith("steam://") else "steam://rungameid/" + target
         result = subprocess.run(["bash", "-c", script, "cold-launch", url],
@@ -82,10 +82,13 @@ class SteamColdLaunchTest(unittest.TestCase):
         self.block = 'steam_root="$HOME/Steam"\n' + self.block
         self.run_launch(SHORTCUT, focus="769 4242")
         self.assertEqual("1145350", (self.launch_dir / "steam-game").read_text().strip())
+        receipt = self.launch_dir / "steam-game-started"
+        self.assertEqual(["session-1-request-2", SHORTCUT, "1145350"], receipt.read_text().splitlines())
         routes.write_text('{}')
         self.focus_count.unlink()
         self.run_launch(SHORTCUT, focus="769 4242")
         self.assertEqual(SHORTCUT, (self.launch_dir / "steam-game").read_text().strip())
+        self.assertEqual(["session-1-request-2", SHORTCUT, SHORTCUT], receipt.read_text().splitlines())
 
     def test_a_shortcut_that_takes_focus_is_handed_over_once_without_waiting_for_the_overview(self):
         result = self.run_launch(SHORTCUT, focus="769 4242")
@@ -155,9 +158,10 @@ class SteamColdLaunchTest(unittest.TestCase):
                    PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                    AGENT_ARGS=str(self.agent_args), SLEEP_ARGS=str(self.sleep_args),
                    AGENT_COUNT=str(self.agent_count), AGENT_STATUS="1",
-                   FOCUS="769", FOCUS_COUNT=str(self.focus_count))
+                   FOCUS="769", FOCUS_COUNT=str(self.focus_count), DD_STEAM_LAUNCH_TOKEN="old-launch")
         result = subprocess.run(["bash", "-c", script, "restart"], env=env, text=True, capture_output=True, timeout=10, check=True)
         self.assertEqual(SHORTCUT, (self.launch_dir / "steam-game").read_text().strip(), result.stdout)
+        self.assertFalse((self.launch_dir / "steam-game-started").exists())
         self.assertEqual(2, len(self.hand_offs(result)), result.stdout)
 
     def test_non_game_steam_urls_remain_on_the_original_startup_arguments(self):

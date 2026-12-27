@@ -729,11 +729,12 @@ long syscall(long number, ...) {
             if (truncating) offset = 0;
             int saved = errno;
             enum quota_operation op = number == SYS_lseek ? QUOTA_SEEK : truncating ? QUOTA_TRUNCATE : QUOTA_WRITE;
+            int cancel = 0;
             int lock = quota_begin(arg1, offset, vector ? 0 : truncating ? arg2 : arg3,
-                                   vector ? (const struct iovec *)arg2 : NULL, vector ? arg3 : 0, op);
+                                   vector ? (const struct iovec *)arg2 : NULL, vector ? arg3 : 0, op, &cancel);
             if (lock == -1) return -1;
             errno = saved;
-            return quota_finish(lock, call_orig_syscall(number, arg1, arg2, arg3, arg4, arg5, arg6));
+            return overlay_finish(lock, cancel, call_orig_syscall(number, arg1, arg2, arg3, arg4, arg5, arg6));
         }
 #endif
 #ifdef __NR_execve

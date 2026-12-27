@@ -333,18 +333,23 @@ object AddedGameArt {
             val allowed = if (full) Slot.values().toSet() else EXTRAS + again
             var need = start intersect allowed
             if (need.isEmpty() || (need == setOf(Slot.ICON) && sgdbKey.isEmpty())) continue
-            val automatic = automaticDir(cache, SteamMatch.remoteAppId(context, game.folder))
-            val tried = File(automatic, EXTRAS_TRIED)
-            if (!full && again.isEmpty() && tried.isFile && tried.lastModified() >= keyChangedAt && System.currentTimeMillis() - tried.lastModified() < RETRY_AFTER_MS) continue
-            automatic.mkdirs()
-            if (Slot.LOGO in need && game.source != Library.ADDED && runCatching { sources.storeLogo(game) }.getOrDefault(false)) {
-                changed = true
-                need = need - Slot.LOGO
+            if (!full && again.isEmpty()) {
+                val tried = File(automaticDir(cache, SteamMatch.remoteAppId(context, game.folder)), EXTRAS_TRIED)
+                if (tried.isFile && tried.lastModified() >= keyChangedAt && System.currentTimeMillis() - tried.lastModified() < RETRY_AFTER_MS) continue
             }
             val match by lazy {
                 steamMatch(context, game) { name ->
                     runCatching { sources.steamSearch(name) }.onFailure { Log.w(TAG, "${game.name}: store search failed (${it.message})") }.getOrNull()
                 }
+            }
+            val automatic = if (AddedGames.remoteFolder(context, game.folder)) {
+                automaticDir(cache, match.takeIf { it.source == "remote" }?.appId)
+            } else cache
+            val tried = File(automatic, EXTRAS_TRIED)
+            automatic.mkdirs()
+            if (Slot.LOGO in need && game.source != Library.ADDED && runCatching { sources.storeLogo(game) }.getOrDefault(false)) {
+                changed = true
+                need = need - Slot.LOGO
             }
             val steamWant = need intersect STEAM_SLOTS
             if (steamWant.isNotEmpty()) {

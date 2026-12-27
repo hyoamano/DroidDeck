@@ -2431,6 +2431,10 @@ case $mode in
       done
       waited=0
       echo "== steam: interface up; launching the requested game $game"
+      if [ -n "${2:-}" ]; then
+        local receipt="$DD_LAUNCH_DIR/steam-game-started"
+        printf '%s\n' "$2" "$1" "$game" > "$receipt.tmp" && mv -f "$receipt.tmp" "$receipt"
+      fi
       _dd_hand_off
       [ -n "$shortcut" ] || return 0
       while [ "$(_dd_focused)" = 769 ] && [ "$waited" -lt 20 ]; do
@@ -2482,7 +2486,7 @@ case $mode in
       fi
       if [ -n "$_dd_held" ]; then
         set -- "${_dd_rest[@]}"
-        steam_hold_launch "$_dd_held" &
+        steam_hold_launch "$_dd_held" "${DD_STEAM_LAUNCH_TOKEN:-}" &
       fi
     fi
     if [ -s "$HOME/.dd-autolaunch" ]; then

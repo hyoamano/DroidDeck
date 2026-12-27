@@ -2,6 +2,7 @@ package com.droiddeck.launcher.remote
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Log
 import com.droiddeck.launcher.frontend.AddedExes
 import com.droiddeck.launcher.frontend.AddedGames
 import com.droiddeck.launcher.remote.overlay.RemoteOverlay
@@ -104,49 +105,72 @@ internal class RemoteLibraries(context: Context) {
         return RemoteOverlay(File(root, base.name), File(mount.canonicalFile, "${base.name}/${folder.name}"))
     }
 
+    var recoveryFailures: Set<String> = emptySet()
+        private set
+
     fun recover() {
         recoverCatalog(replayOverlays = true)
     }
 
     fun recoverCatalog(entries: List<AddedExes.Entry>? = null, replayOverlays: Boolean = false): Boolean {
         val records = games()
-        if (records.isEmpty()) return false
+        if (records.isEmpty()) {
+            recoveryFailures = emptySet()
+            return false
+        }
+        val failures = mutableSetOf<String>()
         var changed = false
         val registered = (entries ?: AddedExes.list(app)).mapTo(HashSet()) { it.folder }
         val removed = SessionPrefs.removedAddedGames(app).toSet()
         for ((key, saved) in records) {
             val base = File(mount, key.removePrefix("game."))
             val folder = File(base, saved.getString("name"))
-            if (folder.path in removed) {
-                removeGame(folder)
-                changed = true
-                continue
-            }
-            if (!replayOverlays && folder.path in registered && !prefs.contains("refresh.${base.name}")) continue
-            overlay(folder).locked {
-                synchronized(changes) {
-                    val game = record(folder) ?: return@synchronized
-                    val root = game.gameRoot()
-                    val target = if (game.getString("root").isEmpty() && root.isNotEmpty()) File(folder, checkedPath(root)) else folder
-                    require(target.canonicalFile == File(mount.canonicalFile, target.relativeTo(mount).path))
-                    restoreView(folder, target, File(mount, ".previous-${base.name}"))
-                    if (folder.path !in registered) {
-                        restoreRegistration(folder, game)
-                        changed = true
+            if (!replayOverlays && folder.path !in removed && folder.path in registered &&
+                base.name !in recoveryFailures && !prefs.contains("refresh.${base.name}")) continue
+            try {
+                if (folder.path in removed) {
+                    removeGame(folder)
+                    changed = true
+                    continue
+                }
+                overlay(folder).locked {
+                    synchronized(changes) {
+                        val game = record(folder) ?: return@synchronized
+                        val root = game.gameRoot()
+                        val target = if (game.getString("root").isEmpty() && root.isNotEmpty()) File(folder, checkedPath(root)) else folder
+                        require(target.canonicalFile == File(mount.canonicalFile, target.relativeTo(mount).path))
+                        restoreView(folder, target, File(mount, ".previous-${base.name}"))
+                        if (folder.path !in registered) {
+                            restoreRegistration(folder, game)
+                            changed = true
+                        }
                     }
                 }
+            } catch (e: Exception) {
+                failures += base.name
+                Log.w("RemoteFiles", "Recovery failed for ${base.name} (${e.javaClass.simpleName})")
             }
         }
+        recoveryFailures = failures
         return changed
     }
 
+    private fun selectedExe(folder: File, target: File, game: JSONObject): File? {
+        fun valid(path: String): File? {
+            if (!path.startsWith(target.path + "/") || !path.endsWith(".exe", true)) return null
+            if (!path.substring(target.path.length + 1).split('/').all(::validSegment)) return null
+            val file = File(path)
+            return file.takeIf { it.canonicalFile == File(mount.canonicalFile, it.relativeTo(mount).path) }
+        }
+        return valid(SessionPrefs.addedGameExe(app, folder.path)) ?: valid(folder.path + "/" + game.optString("exe"))
+    }
+
     private fun restoreRegistration(folder: File, game: JSONObject) {
-        val relative = game.optString("exe")
-        if (!relative.endsWith(".exe", true) || folder.path in SessionPrefs.removedAddedGames(app)) return
-        val exe = File(folder, checkedPath(relative))
-        if (!exe.isFile || exe.canonicalFile != File(mount.canonicalFile, exe.relativeTo(mount).path) ||
-            AddedGames.guestPath(app, exe) == null) return
-        if (SessionPrefs.addedGameExe(app, folder.path).isEmpty()) SessionPrefs.setAddedGameExe(app, folder.path, exe.path)
+        if (folder.path in SessionPrefs.removedAddedGames(app)) return
+        val target = if (game.getString("root").isEmpty()) File(folder, game.gameRoot()) else folder
+        val exe = selectedExe(folder, target, game) ?: return
+        if (!exe.isFile || AddedGames.guestPath(app, exe) == null) return
+        if (SessionPrefs.addedGameExe(app, folder.path) != exe.path) SessionPrefs.setAddedGameExe(app, folder.path, exe.path)
         AddedExes.putIfAbsent(app, AddedExes.Entry(folder.path, exe.path))
     }
 
@@ -170,6 +194,7 @@ internal class RemoteLibraries(context: Context) {
 
     fun <T> modify(request: String, action: RemoteOverlay.(String, String, String) -> T): T {
         val (id, name, path) = checkedPath(request).split('/', limit = 3)
+        check(id !in recoveryFailures)
         val folder = File(mount, "$id/$name")
         requireNotNull(record(folder))
         return overlay(folder).locked {
@@ -188,20 +213,22 @@ internal class RemoteLibraries(context: Context) {
         val game = requireNotNull(record(folder))
         val base = folder.parentFile!!
         val root = game.gameRoot()
-        val relative = game.getString("exe")
         val legacy = game.getString("root").isEmpty() && root.isNotEmpty()
         val target = if (legacy) File(folder, root) else folder
-        val exe = if (legacy) relative.removePrefix("$root/") else relative
         require(validMount() && target.canonicalFile == File(mount.canonicalFile, target.relativeTo(mount).path))
+        val selected = selectedExe(folder, target, game) ?: throw IOException("Executable unavailable")
+        val exe = selected.relativeTo(target).invariantSeparatorsPath
+        val canMove = !legacy && root.isNotEmpty() && '/' !in root && game.steam().appId != null
         var location = root
         val index = try {
-            RemoteTree.scan(storage, root, exe, checkActive)
+            RemoteTree.scan(storage, root, checkActive).also { remote ->
+                if (canMove && remote.files.isEmpty()) overlay(folder).locked { merge(remote).requireExecutable(exe) }
+            }
         } catch (error: IOException) {
             checkActive()
-            if (legacy || root.isEmpty() || '/' in root || game.steam().appId == null ||
-                storage.list("").any { it.name.equals(root, true) }) throw error
+            if (!canMove || storage.list("").any { it.name.equals(root, true) }) throw error
             location = "steamapps/common/$root"
-            RemoteTree.scan(storage, location, exe, checkActive)
+            RemoteTree.scan(storage, location, checkActive)
         }
         val scanned = RemoteSteam.detect(storage, location, index, exe, checkActive)
         val moved = location != root
@@ -212,12 +239,14 @@ internal class RemoteLibraries(context: Context) {
             val backup = File(mount, ".previous-${base.name}")
             restoreView(folder, target, backup)
             val merged = merge(index, if (legacy) "$root/" else "")
+            merged.requireExecutable(exe)
             val staging = if (merged.matches(target)) null else merged.stage(base, checkActive)
             try {
                 synchronized(changes) {
                     checkActive()
                     val current = requireNotNull(record(folder))
                     check(current.gameRoot() == root)
+                    check(selectedExe(folder, target, current) == selected)
                     if (moved) {
                         check(current.steam().appId == scanned.appId)
                         checkNew(current.getString("library"), location)
@@ -330,7 +359,7 @@ internal class RemoteLibraries(context: Context) {
     fun <T> resolve(request: String, read: (RemoteTarget) -> T): T = synchronized(changes) {
         val parts = checkedPath(request).split('/', limit = 3)
         require(parts.size == 3)
-        check(!prefs.contains("refresh.${parts[0]}"))
+        check(parts[0] !in recoveryFailures && !prefs.contains("refresh.${parts[0]}"))
         val game = JSONObject(requireNotNull(prefs.getString("game.${parts[0]}", null)))
         require(parts[1] == game.getString("name"))
         val file = File(mount, request)

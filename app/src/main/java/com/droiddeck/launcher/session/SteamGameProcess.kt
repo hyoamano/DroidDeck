@@ -6,6 +6,22 @@ import org.json.JSONObject
 import java.io.File
 
 object SteamGameProcess {
+    internal class ColdLaunch(private val receipt: File, val token: String, private val requested: String) {
+        @Volatile private var resolved: String? = null
+
+        fun trackingId(gameId: String): String {
+            if (gameId != requested) return gameId
+            resolved?.let { return it }
+            if (receipt.length() !in 1..160L) return gameId
+            val fields = runCatching { receipt.readLines() }.getOrNull() ?: return gameId
+            if (fields.size != 3 || fields[0] != token || fields[1] != requested) return gameId
+            val target = fields[2]
+            if (target != requested && (target.toIntOrNull() ?: 0) <= 0) return gameId
+            resolved = target
+            return target
+        }
+    }
+
     private val waitForExit = "waitforexitandrun".toByteArray()
     private val steamLaunch = "SteamLaunch".toByteArray()
     private val appIdKey = "AppId=".toByteArray()

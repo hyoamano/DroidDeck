@@ -213,6 +213,79 @@ class RemoteRegistrationTest {
         }
     }
 
+    @Test fun refreshAndRecoveryUseTheSelectedExeAndItsSteamId() {
+        val catalog = RemoteLibraries(app)
+        val storage = Storage("Games/Game")
+        val folder = File(mount, "uuid/Game")
+        val selected = File(folder, "Bin/Play.exe")
+        selected.parentFile!!.mkdirs()
+        selected.createNewFile()
+        File(folder, "Game.exe").createNewFile()
+        catalog.prefs.edit().putString("game.uuid",
+            """{"library":"test","root":"Games/Game","name":"Game","exe":"Game.exe"}""").commit()
+        SessionPrefs.setAddedGameExe(app, folder.path, selected.path)
+        storage.content["Games/Game/Bin/Play.exe"] = "remote"
+        storage.content["Games/Game/Bin/steam_appid.txt"] = "42"
+        catalog.refreshFrom(folder, storage)
+        assertEquals(6L, selected.length())
+        assertFalse(File(folder, "Game.exe").exists())
+        assertEquals(42, catalog.steam(folder)!!.detected)
+        assertEquals(listOf("Games/Game/Bin/steam_appid.txt"), storage.reads)
+        catalog.recover()
+        assertEquals(selected.path, AddedExes.list(app).single { it.folder == folder.path }.exe)
+
+        val replacement = catalog.modify("uuid/Game/Bin/Play.exe") { path, _, _ ->
+            writable(path, false, false, true) { error("Unexpected copy") }
+        }.apply { writeText("local") }
+        storage.content.clear()
+        storage.sizes.remove("Game.exe")
+        catalog.refreshFrom(folder, storage)
+        assertTrue(Files.isSameFile(replacement.toPath(), selected.toPath()))
+        assertEquals("local", AddedGames.single(app, folder.path)!!.exe.readText())
+        val offline = object : RemoteStorage by storage {
+            override fun list(path: String): List<RemoteEntry> = throw java.io.IOException("offline")
+        }
+        assertThrows(java.io.IOException::class.java) { catalog.refreshFrom(folder, offline) }
+        assertEquals("local", selected.readText())
+    }
+
+    @Test fun refreshRejectsATombstonedExecutableBeforePublishing() {
+        val catalog = RemoteLibraries(app)
+        val storage = Storage("Game")
+        val folder = File(mount, "uuid/Game").apply { mkdirs() }
+        File(folder, "Game.exe").createNewFile()
+        catalog.prefs.edit().putString("game.uuid",
+            """{"library":"test","root":"Game","name":"Game","exe":"Game.exe"}""").commit()
+        catalog.modify("uuid/Game/Game.exe") { path, _, _ -> delete(path, false) }
+        storage.content["Game/steam_appid.txt"] = "42"
+        assertThrows(java.io.IOException::class.java) { catalog.refreshFrom(folder, storage) }
+        assertFalse(File(folder, "assets.pak").exists())
+        assertNull(catalog.steam(folder)!!.detected)
+    }
+
+    @Test fun legacyRefreshUsesOnlySelectionsUnderTheOriginalGameRoot() {
+        val catalog = RemoteLibraries(app)
+        val storage = Storage("Game")
+        val folder = File(mount, "uuid/deck")
+        val selected = File(folder, "Game/Play.exe")
+        selected.parentFile!!.mkdirs()
+        selected.createNewFile()
+        catalog.prefs.edit().putString("game.uuid",
+            """{"library":"test","root":"","name":"deck","exe":"Game/Game.exe"}""").commit()
+        SessionPrefs.setAddedGameExe(app, folder.path, selected.path)
+        storage.sizes.remove("Game.exe")
+        storage.sizes["Play.exe"] = 22L
+        catalog.refreshFrom(folder, storage)
+        assertEquals(22L, selected.length())
+        val sibling = File(folder, "Other/Play.exe").apply { parentFile!!.mkdirs(); createNewFile() }
+        SessionPrefs.setAddedGameExe(app, folder.path, sibling.path)
+        storage.sizes.remove("Play.exe")
+        storage.sizes["Game.exe"] = 33L
+        catalog.refreshFrom(folder, storage)
+        assertEquals(33L, File(folder, "Game/Game.exe").length())
+        assertTrue(sibling.isFile)
+    }
+
     @Test fun refreshAddsAndRemovesPlaceholdersAndPreservesIdentityOnFailure() {
         val catalog = RemoteLibraries(app)
         val library = RemoteLibrary("test", "nas/deck")

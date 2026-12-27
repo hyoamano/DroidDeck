@@ -45,12 +45,20 @@ internal class OverlayRequests(
                 require(operation == 'M' || operation == 'W' && flags and 4 != 0)
                 input.readUnsignedShort().also { require(it <= 0x1ff) }
             } else null
+            val sync = if (flags and 64 != 0) {
+                require(operation == 'W')
+                when (input.readUnsignedByte()) {
+                    1 -> OsConstants.O_DSYNC
+                    2 -> OsConstants.O_SYNC
+                    else -> throw OverlayError(OverlayError.EINVAL)
+                }
+            } else 0
             libraries.modify(request) { name, library, root ->
                 val source = { relative: String -> open(library, if (root.isEmpty()) relative else "$root/$relative") }
                 when (operation) {
                     'W' -> {
-                        require(flags and 3 != 3 && flags < 64)
-                        val mode = (flags and 3) or OsConstants.O_CLOEXEC or OsConstants.O_NOFOLLOW or
+                        require(flags and 3 != 3)
+                        val mode = (flags and 3) or sync or OsConstants.O_CLOEXEC or OsConstants.O_NOFOLLOW or
                             (if (flags and 32 != 0) OsConstants.O_APPEND else 0)
                         val file = writable(name, flags and 4 != 0, flags and 8 != 0, flags and 16 != 0, source, permissions) {
                             descriptor = Os.open(it.path, mode, 0)

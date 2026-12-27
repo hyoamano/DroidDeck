@@ -75,9 +75,9 @@ class SessionClosingLaunchTest {
         ))
     }
 
-    private fun returnAfterGame(service: SessionService) {
+    private fun returnAfterGame(service: SessionService, gameId: String = "42") {
         ReflectionHelpers.callInstanceMethod<Void>(service, "returnAfterGame",
-            ClassParameter.from(String::class.java, "42"),
+            ClassParameter.from(String::class.java, gameId),
             ClassParameter.from(Int::class.java, ReflectionHelpers.getField<Int>(service, "sessionGen")),
             ClassParameter.from(Int::class.java, ReflectionHelpers.getField<Int>(service, "gameExitWatchToken")),
             ClassParameter.from(Long::class.java, 0L))
@@ -121,6 +121,28 @@ class SessionClosingLaunchTest {
         returnAfterGame(service)
         assertFalse(stop.exists())
         assertFalse(SessionState.closing)
+    }
+
+    @Test fun aMappedWindowKeepsTheSessionOpenWithTheOriginalShortcutProfile() {
+        val service = service()
+        val stop = stopFile(service)
+        val game = ((3551182975uL shl 32) or 0x02000000uL).toString()
+        SessionState.gameId = game
+        val receipt = File(LinuxRuntime.sessionRoot(service), "steam-game-started").apply { writeText("launch\n$game\n42\n") }
+        ReflectionHelpers.setField(service, "coldSteamLaunch", SteamGameProcess.ColdLaunch(receipt, "launch", game))
+        val focus = File(LinuxRuntime.sessionRoot(service), "agent/focus.json")
+        focus.parentFile!!.mkdirs()
+        focus.writeText("""{"focusableWindows":[{"appId":42,"pid":1}]}""")
+        try {
+            returnAfterGame(service, game)
+            assertFalse(stop.exists())
+            assertEquals(game, SessionState.gameId)
+        } finally {
+            ReflectionHelpers.setField(service, "gameExitWatchToken", -1)
+        }
+        focus.delete()
+        returnAfterGame(service, game)
+        assertTrue(stop.exists())
     }
 
     @Test fun aSuspendedSessionIsResumedSoItCanClose() {

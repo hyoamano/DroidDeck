@@ -1,3 +1,5 @@
+#include <pthread.h>
+
 static int overlay_enabled(void) {
     return remote_ids && (__atomic_load_n(&remote_ids->active, __ATOMIC_ACQUIRE) & 2);
 }
@@ -73,9 +75,12 @@ static int overlay_mutate(int op, int dirfd, const char *path, int otherfd, cons
     if (!*name || (to && !*to)) { errno = EACCES; return -1; }
     if (name[strlen(name) - 1] == '/' || (to && to[strlen(to) - 1] == '/')) { errno = ENOTDIR; return -1; }
     int mode = flags;
+    unsigned char sync = 0;
     if (op == 'W') {
         mode = (flags & O_ACCMODE) | (flags & O_CREAT ? 4 : 0) | (flags & O_EXCL ? 8 : 0)
             | (flags & O_TRUNC ? 16 : 0) | (flags & O_APPEND ? 32 : 0);
+        sync = (flags & O_SYNC) == O_SYNC ? 2 : (flags & O_DSYNC) ? 1 : 0;
+        if (sync) mode |= 64;
     } else if (flags & ~1) {
         errno = EOPNOTSUPP;
         return -1;
@@ -93,7 +98,8 @@ static int overlay_mutate(int op, int dirfd, const char *path, int otherfd, cons
     int result = -1, error = EIO;
     if (!remote_connect(sock) && send(sock, header, sizeof(header), MSG_NOSIGNAL) == sizeof(header)
         && !remote_send_name(sock, name) && (!to || !remote_send_name(sock, to))
-        && (!create || send(sock, &bits, sizeof(bits), MSG_NOSIGNAL) == sizeof(bits))) {
+        && (!create || send(sock, &bits, sizeof(bits), MSG_NOSIGNAL) == sizeof(bits))
+        && (!sync || send(sock, &sync, sizeof(sync), MSG_NOSIGNAL) == sizeof(sync))) {
         errno = EIO;
         result = remote_response(sock, flags, op);
         error = errno;
@@ -108,15 +114,30 @@ static void overlay_mode(int dirfd, const char *target, struct stat *st) {
         overlay_path(dirfd, target)) st->st_mode |= S_IWUSR;
 }
 
-static int overlay_lock(const char *path, short type) {
+static void overlay_close_lock(void *arg) {
+    int saved = errno;
+    libc_syscall(SYS_close, (int)(intptr_t)arg);
+    errno = saved;
+}
+
+static ssize_t overlay_finish(int lock, int cancel, ssize_t result) {
+    if (lock >= 0) {
+        overlay_close_lock((void *)(intptr_t)lock);
+        pthread_setcancelstate(cancel, NULL);
+    }
+    return result;
+}
+
+static int overlay_lock(const char *path, short type, int *cancel) {
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, cancel);
     int fd = libc_syscall(SYS_openat, AT_FDCWD, path, O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0);
-    if (fd < 0) return -1;
+    if (fd < 0) {
+        pthread_setcancelstate(*cancel, NULL);
+        return -1;
+    }
     struct flock range = { .l_type = type, .l_whence = SEEK_SET };
     if (libc_syscall(SYS_fcntl, fd, F_OFD_SETLKW, &range) == 0) return fd;
-    int saved = errno;
-    libc_syscall(SYS_close, fd);
-    errno = saved;
-    return -1;
+    return overlay_finish(fd, *cancel, -1);
 }
 
 static int overlay_open_local(const char *path, int flags, const struct stat *visible) {
@@ -150,15 +171,13 @@ static int overlay_read(const char *name, const char *target, int flags, const s
         errno = ENAMETOOLONG;
         return -1;
     }
-    int lock = overlay_lock(lock_path, F_RDLCK);
+    int cancel;
+    int lock = overlay_lock(lock_path, F_RDLCK, &cancel);
     if (lock < 0) return -1;
     struct stat fresh;
     if (!libc_syscall(SYS_newfstatat, AT_FDCWD, target, &fresh, AT_SYMLINK_NOFOLLOW))
         fd = overlay_open_local(path, flags, &fresh);
-    int saved = errno;
-    libc_syscall(SYS_close, lock);
-    errno = saved;
-    return fd;
+    return overlay_finish(lock, cancel, fd);
 }
 
 static int overlay_temp(char *pattern, const char *path, int suffix, int flags, int directory) {

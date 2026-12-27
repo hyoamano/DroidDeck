@@ -60,6 +60,8 @@ class RemoteLaunchTest {
     @Test fun shortcutAndFullGameIdsResolveTheSameRemoteFolder() {
         val shortcut = SessionPrefs.addedGameAppId(app, folder.path, 0x87654321L)
         val gameId = java.lang.Long.toUnsignedString(SteamShortcuts.gameId(shortcut))
+        assertTrue(SessionService.launchFilesReady(app, true, gameId, null, emptyList()) { it == "uuid" })
+        assertFalse(SessionService.launchFilesReady(app, false, null, "$guest/Game.exe", emptyList()) { it != "uuid" })
         assertFalse(steam(gameId))
         assertFalse(steam(shortcut.toString()))
         assertTrue(SessionService.launchFilesReady(app, true, gameId, null, emptyList()) { true })

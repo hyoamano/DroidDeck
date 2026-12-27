@@ -1,6 +1,6 @@
 package com.droiddeck.launcher.session
 
-import com.droiddeck.launcher.remote.RemoteFileServer
+import com.droiddeck.launcher.remote.SessionRemoteFiles
 import com.droiddeck.launcher.remote.RemoteTree
 import com.droiddeck.launcher.core.AddonPack
 import com.droiddeck.launcher.frontend.AddedGames
@@ -133,6 +133,8 @@ class SessionService : Service() {
     private var pendingSteamTrainers: String? = null
     private var pendingSteamTrainerGame: String? = null
     private var pendingSteamPreviousGameId: String? = null
+    private var coldSteamLaunch: SteamGameProcess.ColdLaunch? = null
+    private var pendingPreviousLaunch: SteamGameProcess.ColdLaunch? = null
     private var pendingSteamPreviousGamePending = false
     private var launchTrainers: String? = null
     private var launchTrainerGame: String? = null
@@ -216,11 +218,11 @@ class SessionService : Service() {
     // What this session's agent observer is told when a game comes to the front (null in a thawed session)
     private var gameFocusListener: ((Long) -> Unit)? = null
 
-    private var remoteFiles: RemoteFileServer? = null
+    private var remoteFiles: SessionRemoteFiles? = null
 
     override fun onCreate() {
         super.onCreate()
-        remoteFiles = RemoteFileServer(this, SessionPrefs.remoteCacheMiB(this)).also { it.start() }
+        remoteFiles = SessionRemoteFiles(this, SessionPrefs.remoteCacheMiB(this))
         screenOn = readScreenOn()
         registerReceiver(screenReceiver, IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -573,6 +575,13 @@ class SessionService : Service() {
         if (SessionPrefs.clearCachedApps(this)) clearCachedApps()
         cancelQueuedSteamGame(clearMailbox = false)
         clearSteamGameMailbox()
+        val launch = resolvedGameId?.takeIf {
+            SessionState.mode == MODE_STEAM && !thaw && launchSteamUrl == GAME_URL_PREFIX + it &&
+                (it.toULongOrNull()?.toUInt() == 0x02000000u && it.length > 10)
+        }?.let {
+            SteamGameProcess.ColdLaunch(File(LinuxRuntime.sessionRoot(this), STEAM_GAME_STARTED), java.util.UUID.randomUUID().toString(), it)
+        }
+        coldSteamLaunch = launch
         if (SessionState.mode == MODE_STEAM) {
             resolvedGameId?.let { watchGameExit(it, gen, ++gameExitWatchToken) }
         }
@@ -585,7 +594,7 @@ class SessionService : Service() {
                 val appId = resolvedGameId?.removePrefix("steam://rungameid/")?.substringBefore('/')?.toIntOrNull()
                 if (appId != null) SteamInputOverride.clearEmptyGamepadOverrides(this, appId)
             }
-            runSession(gen, launchSteamUrl, frontendSteamGame)
+            runSession(gen, launchSteamUrl, frontendSteamGame, launch?.token)
         }, "session-start")
         starter.start()
         StartStallWatch.watch(starter, { gen != sessionGen || openedGen == gen })
@@ -646,7 +655,7 @@ class SessionService : Service() {
     }
 
 
-    private fun runSession(gen: Int, launchSteamUrl: String?, frontendSteamGame: Boolean) {
+    private fun runSession(gen: Int, launchSteamUrl: String?, frontendSteamGame: Boolean, launchToken: String?) {
         if (restoreMissing) {
             Log.w(TAG, "the frozen session to thaw is not there")
             failSession(gen, "SNAPSHOT_MISSING", "The frozen session is no longer available", -1)
@@ -755,9 +764,11 @@ class SessionService : Service() {
             return
         }
         val steamHere = SessionState.mode == MODE_STEAM || SessionState.mode == MODE_DESKTOP
-        val filesReady = !NativeGuest.enabled(this) || launchFilesReady(
+        val nativeGuest = NativeGuest.enabled(this)
+        if (nativeGuest) remoteFiles?.prepareGuest()
+        val filesReady = !nativeGuest || launchFilesReady(
             this, steamHere, SessionState.gameId ?: restoreFrom?.gameId, SessionState.program, SessionState.programArgs,
-        ) { remoteFiles?.awaitReady() == true }
+        ) { remoteFiles?.awaitReady(it) == true }
         if (!stillStarting()) return
         if (!filesReady) {
             failSession(gen, "REMOTE_FILES_FAILED", getString(R.string.remote_service_failed), -1)
@@ -925,6 +936,7 @@ class SessionService : Service() {
             if (com.droiddeck.launcher.gpu.Lossless.owned(this)) guest.add("DD_LOSSLESS_OWNED=1")
         }
         guest.add("DD_LAUNCH_DIR=" + sessionRoot.path)
+        if (launchToken != null) guest.add("DD_STEAM_LAUNCH_TOKEN=$launchToken")
         // this session's worker number: the shared field may be a newer session's by the time it is used
         var ownWorkers = 0
         if (com.droiddeck.launcher.runtime.GuestWorkers.enabled(this)) {
@@ -2436,15 +2448,20 @@ class SessionService : Service() {
             return
         }
         val accepted = gameId!!
-        if (pendingSteamGameId == null && SteamGameProcess.alreadyRunning(accepted, SessionState.gameId)) {
+        val current = SessionState.gameId
+        val tracked = current?.let { coldSteamLaunch?.trackingId(it) ?: it }
+        if (pendingSteamGameId == null && SteamGameProcess.alreadyRunning(
+                if (accepted == current) tracked ?: accepted else accepted, tracked)) {
             Log.i(TAG, "game $accepted is already running; resuming it instead of launching it again")
             if (SessionState.suspended || SessionState.suspending) resumeSession()
             return
         }
         if (!pendingSteamPreviousGamePending) {
             pendingSteamPreviousGameId = SessionState.gameId
+            pendingPreviousLaunch = coldSteamLaunch
             pendingSteamPreviousGamePending = true
         }
+        coldSteamLaunch = null
         if (pendingSteamGameId != null) {
             Log.i(TAG, "replacing queued game ${pendingSteamGameId} with $accepted")
         }
@@ -2464,15 +2481,16 @@ class SessionService : Service() {
         mainHandler.post(flushSteamGame)
     }
 
-    private fun flushQueuedSteamGame() {
+    private fun flushQueuedSteamGame(filesReady: Boolean? = null) {
         val gameId = pendingSteamGameId ?: return
         val gen = pendingSteamGameGeneration
         val exitWatchToken = pendingSteamGameExitWatchToken
         if (exitWatchToken != gameExitWatchToken) return
         if (gen != sessionGen || !SessionState.running || SessionState.stopRequested ||
             SessionState.mode != MODE_STEAM || SessionState.gameId != gameId ||
-            !GameLaunchLink.validId(gameId)) {
+            !GameLaunchLink.validId(gameId) || filesReady == false) {
             val previousGameId = pendingSteamPreviousGameId
+            val previousLaunch = pendingPreviousLaunch
             val queuedProfileId = SessionPrefs.screenEffectsProfileId(MODE_STEAM, gameId, null)
             val canRestore = gen == sessionGen &&
                 SessionState.running && !SessionState.stopRequested &&
@@ -2483,6 +2501,8 @@ class SessionService : Service() {
             cancelQueuedSteamGame()
 
             if (canRestore) {
+                if (filesReady == false) Toast.makeText(this, R.string.remote_service_failed, Toast.LENGTH_LONG).show()
+                coldSteamLaunch = previousLaunch
                 SessionState.gameId = previousGameId
                 val previousProfileId =
                     SessionPrefs.screenEffectsProfileId(MODE_STEAM, previousGameId, null)
@@ -2499,6 +2519,18 @@ class SessionService : Service() {
         }
         if (SessionState.phase != SessionPhase.READY) {
             mainHandler.postDelayed(flushSteamGame, GAME_LAUNCH_RETRY_MS)
+            return
+        }
+
+        val files = remoteFiles
+        if (filesReady == null && files?.needsLaunchCheck() == true) {
+            Thread({
+                val game = remoteGame(this, gameId.toULongOrNull()?.toLong())
+                val ready = game == null || files.awaitReady(game)
+                mainHandler.post {
+                    if (gen == sessionGen && exitWatchToken == gameExitWatchToken) flushQueuedSteamGame(ready)
+                }
+            }, "steam-launch-files").start()
             return
         }
 
@@ -2542,6 +2574,7 @@ class SessionService : Service() {
         token: Int,
         previousGameId: String? = null
     ) {
+        val launch = coldSteamLaunch
         Thread({
             var startupRemaining = GAME_START_TIMEOUT_MS
             var lastStartupCheck = android.os.SystemClock.elapsedRealtime()
@@ -2564,15 +2597,17 @@ class SessionService : Service() {
                         lastStartupCheck = now
                     }
                 }
-                gamePid = SteamGameProcess.runningPid(gameId, gamePid)
-                if (gamePid != null || gameWindowOpen(gameId)) {
+                val tracked = launch?.trackingId(gameId) ?: gameId
+                gamePid = SteamGameProcess.runningPid(tracked, gamePid)
+                if (gamePid != null || gameWindowOpen(tracked)) {
                     if (!seen) {
-                        Log.i(TAG, "game $gameId started; tracking its exit")
+                        Log.i(TAG, "game $gameId started; tracking $tracked for exit")
                         mainHandler.post {
                             if (token == gameExitWatchToken && gen == sessionGen &&
                                 pendingSteamPreviousGamePending &&
                                 pendingSteamPreviousGameId == previousGameId) {
                                 pendingSteamPreviousGameId = null
+                                pendingPreviousLaunch = null
                                 pendingSteamPreviousGamePending = false
                             }
                         }
@@ -2587,8 +2622,11 @@ class SessionService : Service() {
                                 return@post
                             }
 
-                            if (previousGameId != null && steamGameRunning(previousGameId)) {
+                            val previousLaunch = pendingPreviousLaunch
+                            pendingPreviousLaunch = null
+                            if (previousGameId != null && steamGameRunning(previousLaunch?.trackingId(previousGameId) ?: previousGameId)) {
                                 Log.w(TAG, "game $gameId did not start; restoring previous game $previousGameId")
+                                coldSteamLaunch = previousLaunch
                                 SessionState.gameId = previousGameId
                                 val previousProfileId =
                                     SessionPrefs.screenEffectsProfileId(MODE_STEAM, previousGameId, null)
@@ -2655,7 +2693,7 @@ class SessionService : Service() {
                 return@postDelayed
             }
 
-            if (steamGameRunning(gameId)) {
+            if (steamGameRunning(coldSteamLaunch?.trackingId(gameId) ?: gameId)) {
                 Log.i(TAG, "game $gameId is running again; restarting its exit watcher")
                 watchGameExit(gameId, gen, token)
                 return@postDelayed
@@ -2739,6 +2777,7 @@ class SessionService : Service() {
         pendingSteamTrainers = null
         pendingSteamTrainerGame = null
         pendingSteamPreviousGameId = null
+        pendingPreviousLaunch = null
         pendingSteamPreviousGamePending = false
         pendingSteamGameGeneration = -1
         pendingSteamGameExitWatchToken = -1
@@ -2750,6 +2789,7 @@ class SessionService : Service() {
         val directory = LinuxRuntime.sessionRoot(this)
         File(directory, STEAM_GAME_REQUEST).delete()
         File(directory, STEAM_GAME_REQUEST + ".tmp").delete()
+        File(directory, STEAM_GAME_STARTED).delete()
         File(directory, TRAINERS_REQUEST).delete()
         File(directory, TRAINERS_REQUEST + ".tmp").delete()
     }
@@ -3699,26 +3739,33 @@ class SessionService : Service() {
         private const val TAG = "SessionService"
 
         internal fun launchFilesReady(
-            context: Context, steamHere: Boolean, gameId: String?, program: String?, args: List<String>, awaitReady: () -> Boolean,
+            context: Context, steamHere: Boolean, gameId: String?, program: String?, args: List<String>, awaitReady: (String?) -> Boolean,
         ): Boolean {
             val mount = "/${RemoteTree.MOUNT}/"
-            val explicit = program?.startsWith(mount) == true || args.any { it.startsWith(mount) }
-            if (explicit) return awaitReady()
-            if (steamHere) return awaitReady() || !remoteGame(context, gameId?.toULongOrNull()?.toLong())
+            val explicit = program?.takeIf { it.startsWith(mount) } ?: args.firstOrNull { it.startsWith(mount) }
+            if (explicit != null) return awaitReady(explicit.removePrefix(mount).substringBefore('/'))
+            if (steamHere) {
+                val game = remoteGame(context, gameId?.toULongOrNull()?.toLong())
+                return awaitReady(game) || game == null
+            }
             val launch = NoSteamLaunch.attach(program, args) ?: return true
-            return launch.dir != null || !remoteGame(context, launch.appId) || awaitReady()
+            if (launch.dir != null) return true
+            val game = remoteGame(context, launch.appId) ?: return true
+            return awaitReady(game)
         }
 
-        private fun remoteGame(context: Context, id: Long?): Boolean {
-            if (id == null) return false
-            if (id in 1L..Int.MAX_VALUE.toLong()) {
-                val target = AddedGames.seededTarget(context, id.toInt()) ?: return false
-                return target.startsWith("/${RemoteTree.MOUNT}/") || AddedGames.remoteFolder(context, File(target))
+        private fun remoteGame(context: Context, id: Long?): String? {
+            if (id == null) return null
+            val target = if (id in 1L..Int.MAX_VALUE.toLong()) {
+                AddedGames.seededTarget(context, id.toInt()) ?: return null
+            } else {
+                val shortcut = if (id in 0x80000000L..0xffffffffL) id else
+                    (id ushr 32).takeIf { SteamShortcuts.gameId(it) == id } ?: return null
+                SessionPrefs.addedGameFolders(context)[shortcut] ?: return null
             }
-            val shortcut = if (id in 0x80000000L..0xffffffffL) id else
-                (id ushr 32).takeIf { SteamShortcuts.gameId(it) == id } ?: return false
-            val folder = SessionPrefs.addedGameFolders(context)[shortcut] ?: return false
-            return AddedGames.remoteFolder(context, File(folder))
+            val mount = "/${RemoteTree.MOUNT}/"
+            if (target.startsWith(mount)) return target.removePrefix(mount).substringBefore('/')
+            return File(target).takeIf { AddedGames.remoteFolder(context, it) }?.parentFile?.name
         }
 
         internal fun usesFirefoxSoftwareRender(bridge: Boolean, venus: Boolean, systemDriverSteamPath: Boolean, xclipseRadv: Boolean): Boolean =
@@ -3784,6 +3831,7 @@ class SessionService : Service() {
         private const val GAME_LAUNCH_RETRY_MS = 250L
         private const val DOWNLOAD_POLL_MS = 2_000L
         private const val STEAM_GAME_REQUEST = "steam-game"
+        private const val STEAM_GAME_STARTED = "steam-game-started"
         private const val TRAINERS_REQUEST = "trainers-game"
         private const val TRAINERS_LIST = "trainers-for-"
         private const val GAME_URL_PREFIX = "steam://rungameid/"

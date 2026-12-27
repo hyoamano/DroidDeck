@@ -3,6 +3,7 @@
 #define REMOTE_MOUNT "/mnt/ddremote/"
 #define REMOTE_COUNT 4096
 #define REMOTE_PROBES 16
+#define REMOTE_CHECK_READS 8
 
 // Layout shared with RemoteIdentities.kt. Android may reuse an inode after release.
 struct remote_identity {
@@ -114,7 +115,7 @@ static int remote_open(int dirfd, const char *path, int flags, mode_t mode) {
     if (libc_syscall(SYS_newfstatat, AT_FDCWD, target, &st, 0)) return -1;
     if (S_ISDIR(st.st_mode)) return -2;
     if (!remote_ids) { errno = EIO; return -1; }
-    if (st.st_nlink > 1 && overlay_enabled())
+    if (st.st_nlink > 1 && overlay_enabled() && !(__atomic_load_n(&remote_ids->active, __ATOMIC_ACQUIRE) & REMOTE_CHECK_READS))
         return overlay_read(name, target, flags, &st);
     int sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (sock < 0) return -1;

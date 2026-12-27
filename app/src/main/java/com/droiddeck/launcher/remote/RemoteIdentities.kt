@@ -6,7 +6,9 @@ import java.io.RandomAccessFile
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
 
-internal class RemoteIdentities(file: File, private val writable: Boolean = false) : Closeable {
+internal class RemoteIdentities(
+    file: File, private val writable: Boolean = false, private val checkReads: Boolean = false,
+) : Closeable {
     // Shared with nativeguest/hook/remote.c. Publish the proxy device last.
     private val table = RandomAccessFile(file, "rw").use { backing ->
         backing.setLength(BYTES)
@@ -38,7 +40,8 @@ internal class RemoteIdentities(file: File, private val writable: Boolean = fals
     @Synchronized
     fun setActive(active: Boolean) {
         if (closed) return
-        table.putLong(0, if (!active) 0L else if (writable && issued) 7L else if (writable) 3L else 1L)
+        val flags = if (writable && issued) 7L else if (writable) 3L else 1L
+        table.putLong(0, if (!active) 0L else if (checkReads) flags or CHECK_READS else flags)
     }
 
     @Synchronized
@@ -76,11 +79,21 @@ internal class RemoteIdentities(file: File, private val writable: Boolean = fals
         }
     }
 
-    private companion object {
-        const val COUNT = 4096
-        const val STRIDE = 32
-        const val PROBES = 16
-        const val HEADER = 16
-        const val BYTES = HEADER + COUNT * STRIDE.toLong()
+    companion object {
+        // Guests map the file once, even when the first game is imported later.
+        fun prepareInactive(file: File) {
+            RandomAccessFile(file, "rw").use {
+                it.setLength(BYTES)
+                it.writeLong(0L)
+                it.writeLong(0L)
+            }
+        }
+
+        private const val CHECK_READS = 8L
+        private const val COUNT = 4096
+        private const val STRIDE = 32
+        private const val PROBES = 16
+        private const val HEADER = 16
+        private const val BYTES = HEADER + COUNT * STRIDE.toLong()
     }
 }

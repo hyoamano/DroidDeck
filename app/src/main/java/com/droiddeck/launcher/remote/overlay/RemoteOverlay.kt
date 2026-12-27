@@ -18,6 +18,8 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.attribute.PosixFilePermission
@@ -66,7 +68,11 @@ internal class RemoteOverlay(
                     lock.writeBytes(limit)
                 }
                 Files.deleteIfExists(File(metadata, "state.tmp").toPath())
-                if (safe(pending).exists()) finish(pending.bufferedReader().use { it.readLine() })
+                if (safe(pending).exists()) {
+                    val journal = pending.readLines()
+                    index.load(journal.drop(1))
+                    finish(journal.first(), replay = true)
+                }
                 Files.deleteIfExists(replaced.toPath())
                 Files.deleteIfExists(link.toPath())
                 Files.deleteIfExists(data.toPath())
@@ -98,7 +104,23 @@ internal class RemoteOverlay(
         Files.setPosixFilePermissions(toPath(), permissions)
     }
 
-    private fun finish(command: String) {
+    private fun pruneEmptyParents(path: String) {
+        if (index.entries.any { (name, entry) -> entry.kind != Kind.DELETED && name.startsWith("$path/") }) {
+            throw OverlayError(ENOTEMPTY)
+        }
+        val root = local(path).toPath()
+        if (Files.notExists(root, NOFOLLOW_LINKS)) return
+        val parents = ArrayList<Path>()
+        Files.walk(root).use { paths ->
+            paths.forEach {
+                if (!Files.isDirectory(it, NOFOLLOW_LINKS)) throw OverlayError(ENOTEMPTY)
+                if (it != root) parents.add(it)
+            }
+        }
+        parents.asReversed().forEach(Files::delete)
+    }
+
+    private fun finish(command: String, replay: Boolean = false) {
         val (operation, path, source) = command.split('\t')
         val destination = visible(path)
         when (operation) {
@@ -117,9 +139,14 @@ internal class RemoteOverlay(
                 if (!Files.isSameFile(to.toPath(), destination.toPath())) throw IOException("Overlay publication failed")
                 if (source.isNotEmpty()) Files.deleteIfExists(visible(source).toPath())
             }
-            "delete" -> {
+            "delete", "rmdir" -> {
+                val privateFile = local(path)
+                if (replay && (operation == "rmdir" || destination.isDirectory || privateFile.isDirectory)) {
+                    if (destination.exists() && !destination.isDirectory) throw OverlayError(ENOTDIR)
+                    pruneEmptyParents(path)
+                }
                 Files.deleteIfExists(destination.toPath())
-                Files.deleteIfExists(local(path).toPath())
+                Files.deleteIfExists(privateFile.toPath())
             }
             "mkdir" -> {
                 val privateDir = local(path)
@@ -243,9 +270,12 @@ internal class RemoteOverlay(
         val target = visible(path)
         if (!target.exists()) throw OverlayError(ENOENT)
         if (target.isDirectory != directory) throw OverlayError(if (directory) ENOTDIR else EISDIR)
-        if (directory && target.list()?.isEmpty() != true) throw OverlayError(ENOTEMPTY)
+        if (directory) {
+            if (target.list()?.isEmpty() != true) throw OverlayError(ENOTEMPTY)
+            pruneEmptyParents(path)
+        }
         index.remove(path)
-        publish("delete", path)
+        publish(if (directory) "rmdir" else "delete", path)
     }
 
     fun rename(from: String, to: String, noReplace: Boolean, open: (String) -> RemoteFile) {

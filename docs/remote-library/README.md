@@ -2,6 +2,8 @@
 
 Use a trusted SMB share to run a Windows game in the native Linux runtime. Keep the server available throughout play and use a read-only account.
 
+Only run games you trust together. Guest processes share the app UID and can access other registered games through the file service, including their local changes and deletion markers. This applies across all configured shares.
+
 ## Add a game
 
 1. In the custom games library, select **Add game**, then **Remote game libraries**.
@@ -23,7 +25,7 @@ Refresh the entry in the game editor after moving or updating files. Launching f
 
 The first writable open that preserves existing content copies the entire file. Copies above 16 MiB fail with `EFBIG`. Explicit truncation skips the download. The service checks size and, when available, version before publishing a completed copy. New files respect the requested permissions and guest umask. Directories retain owner access so the app can manage the overlay.
 
-Startup and subsequent mutations replay interrupted operations. Refresh stages a new directory and keeps the previous tree until the app saves the corresponding remote path. Recovery rolls back an unfinished switch or cleans up the backup after a successful commit. The two directory moves can leave a brief gap for concurrent readers.
+Startup and subsequent mutations replay interrupted operations. If replay fails for one game, its files stay unavailable through the service until a successful restart. Other games remain available. Refresh stages a new directory and keeps the previous tree until the app saves the corresponding remote path. Recovery rolls back an unfinished switch or cleans up the backup after a successful commit. The two directory moves can leave a brief gap for concurrent readers.
 
 The 256 MiB limit per game counts logical file lengths. The service and guest coordinate copies, intercepted seeks and writes with a shared lock. Common write, positional write, vector write and truncate paths return `ENOSPC` on growth past the limit. This is a best-effort application limit. Direct kernel calls, internal library writes and concurrent reads that move a shared file offset can bypass it. Filesystem metadata and deleted files still held open can consume additional space.
 

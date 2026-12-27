@@ -25,6 +25,56 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
+internal class SessionRemoteFiles(context: Context, private val cacheMiB: Int) : Closeable {
+    private val app = context.applicationContext
+    private val libraries = RemoteLibraries(app)
+    private var closed = false
+    private var server: RemoteFileServer? = null
+    private var changes: Closeable? = null
+
+    @Synchronized
+    fun prepareGuest() {
+        if (closed || server != null) return
+        if (changes == null) changes = libraries.observeGames { if (it) start() }
+        if (libraries.hasGames()) {
+            start()
+        } else {
+            try {
+                RemoteIdentities.prepareInactive(File(app.filesDir, ".ddremote-ids"))
+            } catch (e: IOException) {
+                Log.w("RemoteFiles", "Cannot prepare guest identity table", e)
+            }
+        }
+    }
+
+    @Synchronized
+    private fun start() {
+        if (closed || server != null) return
+        server = RemoteFileServer(app, cacheMiB).also { it.start() }
+        changes?.close()
+        changes = null
+    }
+
+    @Synchronized
+    fun needsLaunchCheck() = server?.let { !it.allReady() } ?: libraries.hasGames()
+
+    fun awaitReady(game: String?): Boolean {
+        val active = synchronized(this) {
+            if (closed) return false
+            if (server == null && libraries.hasGames()) start()
+            server ?: return game == null
+        }
+        return active.awaitReady(game)
+    }
+
+    @Synchronized
+    override fun close() {
+        closed = true
+        changes?.close()
+        server?.close()
+    }
+}
+
 internal class RemoteFileServer(context: Context, cacheMiB: Int) : Closeable {
     private val app = context.applicationContext
     private val libraries = RemoteLibraries(app)
@@ -39,7 +89,10 @@ internal class RemoteFileServer(context: Context, cacheMiB: Int) : Closeable {
     private var server: LocalServerSocket? = null
     private var identities: RemoteIdentities? = null
 
-    fun awaitReady() = initialized.await(30, TimeUnit.SECONDS) && !stopped
+    fun allReady() = initialized.count == 0L && !stopped && libraries.recoveryFailures.isEmpty()
+
+    fun awaitReady(game: String? = null) =
+        initialized.await(30, TimeUnit.SECONDS) && !stopped && game !in libraries.recoveryFailures
 
     fun start(): Thread {
         return thread(name = "remote-opens") {
@@ -52,7 +105,9 @@ internal class RemoteFileServer(context: Context, cacheMiB: Int) : Closeable {
                     if (stopped) return@thread
                     val socket = LocalServerSocket("dd.remote.${Process.myUid()}")
                     server = socket
-                    val table = RemoteIdentities(File(app.filesDir, ".ddremote-ids"), writable = true)
+                    val table = RemoteIdentities(
+                        File(app.filesDir, ".ddremote-ids"), writable = true, checkReads = libraries.recoveryFailures.isNotEmpty(),
+                    )
                     identities = table
                     socket to table
                 }
